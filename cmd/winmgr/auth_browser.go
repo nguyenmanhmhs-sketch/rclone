@@ -264,6 +264,7 @@ func (am *PKCEAuthManager) VerifyRemoteMetadata(ctx context.Context, remote stri
 		args = append([]string{"--config", am.rcloneConfig}, args...)
 	}
 	cmd := exec.CommandContext(ctx, am.rclonePath, args...)
+	hideConsoleWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("remote metadata verify failed: %s: %w", RedactSensitive(string(out)), err)

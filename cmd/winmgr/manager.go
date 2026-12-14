@@ -137,6 +137,7 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 		},
 		processStarter: func(ctx context.Context, bin string, args []string) (MountProcess, error) {
 			cmd := exec.Command(bin, args...)
+			hideConsoleWindow(cmd)
 			if err := cmd.Start(); err != nil {
 				return nil, err
 			}
@@ -240,17 +241,26 @@ func (m *Manager) ensureRCCredentialsLocked() error {
 
 // ProbeSupportedFlags checks which patch flags the configured rclone binary understands.
 func (m *Manager) ProbeSupportedFlags(ctx context.Context) map[string]bool {
-	out, err := exec.CommandContext(ctx, m.rclonePath, "mount", "--help").CombinedOutput()
 	supported := map[string]bool{
 		"--vfs-write-back-max-tries": false,
 		"--vfs-recycle-bin":          false,
 		"--log-file-utf8-bom":        false,
 	}
-	if err == nil {
-		text := string(out)
-		for flag := range supported {
-			supported[flag] = strings.Contains(text, flag)
-		}
+	var combined strings.Builder
+	cmdMount := exec.CommandContext(ctx, m.rclonePath, "mount", "--help")
+	hideConsoleWindow(cmdMount)
+	if out, err := cmdMount.CombinedOutput(); err == nil {
+		combined.Write(out)
+		combined.WriteByte('\n')
+	}
+	cmdFlags := exec.CommandContext(ctx, m.rclonePath, "help", "flags")
+	hideConsoleWindow(cmdFlags)
+	if out, err := cmdFlags.CombinedOutput(); err == nil {
+		combined.Write(out)
+	}
+	text := combined.String()
+	for flag := range supported {
+		supported[flag] = strings.Contains(text, flag)
 	}
 	m.mu.Lock()
 	m.supportedFlags = supported

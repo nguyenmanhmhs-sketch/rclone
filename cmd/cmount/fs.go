@@ -24,13 +24,14 @@ const fhUnset = ^uint64(0)
 
 // FS represents the top level filing system
 type FS struct {
-	VFS       *vfs.VFS
-	f         fs.Fs
-	opt       *mountlib.Options
-	ready     chan (struct{})
-	mu        sync.Mutex // to protect the below
-	handles   []vfs.Handle
-	destroyed atomic.Int32
+	VFS        *vfs.VFS
+	f          fs.Fs
+	opt        *mountlib.Options
+	mountpoint string
+	ready      chan (struct{})
+	mu         sync.Mutex // to protect the below
+	handles    []vfs.Handle
+	destroyed  atomic.Int32
 }
 
 // NewFS makes a new FS
@@ -333,6 +334,7 @@ func (fsys *FS) CreateEx(filePath string, mode uint32, fi *fuse.FileInfo_t) (err
 		return translateError(err)
 	}
 	fi.Fh = fsys.openHandle(handle)
+	fsys.notifyShellCreate(filePath)
 	return 0
 }
 
@@ -421,7 +423,11 @@ func (fsys *FS) Unlink(filePath string) (errc int) {
 	if errc != 0 {
 		return errc
 	}
-	return translateError(parentDir.RemoveName(leaf))
+	errc = translateError(parentDir.RemoveName(leaf))
+	if errc == 0 {
+		fsys.notifyShellDelete(filePath)
+	}
+	return errc
 }
 
 // Mkdir creates a directory.
@@ -432,7 +438,11 @@ func (fsys *FS) Mkdir(dirPath string, mode uint32) (errc int) {
 		return errc
 	}
 	_, err := parentDir.Mkdir(leaf)
-	return translateError(err)
+	errc = translateError(err)
+	if errc == 0 {
+		fsys.notifyShellMkdir(dirPath)
+	}
+	return errc
 }
 
 // Rmdir removes a directory
@@ -442,13 +452,23 @@ func (fsys *FS) Rmdir(dirPath string) (errc int) {
 	if errc != 0 {
 		return errc
 	}
-	return translateError(parentDir.RemoveName(leaf))
+	errc = translateError(parentDir.RemoveName(leaf))
+	if errc == 0 {
+		fsys.notifyShellRmdir(dirPath)
+	}
+	return errc
 }
 
 // Rename renames a file.
 func (fsys *FS) Rename(oldPath string, newPath string) (errc int) {
 	defer log.Trace(oldPath, "newPath=%q", newPath)("errc=%d", &errc)
-	return translateError(fsys.VFS.Rename(oldPath, newPath))
+	node, _ := fsys.VFS.Stat(oldPath)
+	isDir := node != nil && node.IsDir()
+	errc = translateError(fsys.VFS.Rename(oldPath, newPath))
+	if errc == 0 {
+		fsys.notifyShellRename(oldPath, newPath, isDir)
+	}
+	return errc
 }
 
 // Windows sometimes seems to send times that are the epoch which is
