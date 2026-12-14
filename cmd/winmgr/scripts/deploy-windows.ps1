@@ -55,10 +55,14 @@ if ($BisyncPairsPath -and (Test-Path -LiteralPath $BisyncPairsPath)) {
 
 $startupDir = [Environment]::GetFolderPath("Startup")
 $startupItems = @()
+$activeStartupItems = @()
 if (Test-Path -LiteralPath $startupDir) {
-    $startupItems = Get-ChildItem -LiteralPath $startupDir -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match "rclone|onedrive|mount|emc" } |
-        Select-Object FullName, LastWriteTime
+    $startupFiles = Get-ChildItem -LiteralPath $startupDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "rclone|onedrive|mount|emc" }
+    $startupItems = $startupFiles | Select-Object FullName, LastWriteTime
+    $activeStartupItems = $startupFiles |
+        Where-Object { $_.Extension.ToLowerInvariant() -in @(".vbs", ".bat", ".cmd", ".ps1", ".lnk") } |
+        Select-Object FullName, Name, LastWriteTime
 }
 
 $runKeys = @()
@@ -73,23 +77,27 @@ if (Test-Path $hkcuRun) {
 }
 
 $inventory = @{
-    timestamp = (Get-Date).ToString("o")
-    scripts   = @()
-    tasks     = @()
-    startup   = $startupItems
-    runKeys   = $runKeys
+    timestamp     = (Get-Date).ToString("o")
+    scripts       = @()
+    tasks         = @()
+    startup       = $startupItems
+    activeStartup = $activeStartupItems
+    runKeys       = $runKeys
 }
 
 if (Test-Path -LiteralPath $LegacyDir) {
-    $inventory.scripts = Get-ChildItem -LiteralPath $LegacyDir -Include *.ps1,*.bat,*.vbs -Recurse -ErrorAction SilentlyContinue |
-        Select-Object FullName, LastWriteTime
+    $inventory.scripts = @(Get-ChildItem -LiteralPath $LegacyDir -Include *.ps1,*.bat,*.vbs -Recurse -ErrorAction SilentlyContinue |
+        Select-Object FullName, LastWriteTime)
 }
-$inventory.tasks = Get-ScheduledTask -ErrorAction SilentlyContinue |
+$inventory.tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
     Where-Object { $_.TaskName -like "*rclone*" } |
-    Select-Object TaskName, TaskPath, State
+    Select-Object TaskName, TaskPath, State)
 
-Write-PlanLog ("Inventory: {0} script(s), {1} task(s), {2} startup shortcut(s), {3} Run entry(s)." -f `
-    $inventory.scripts.Count, $inventory.tasks.Count, $inventory.startup.Count, $inventory.runKeys.Count)
+Write-PlanLog ("Inventory: {0} script(s), {1} task(s), {2} startup item(s) ({3} active), {4} Run entry(s)." -f `
+    $inventory.scripts.Count, $inventory.tasks.Count, $inventory.startup.Count, $activeStartupItems.Count, $inventory.runKeys.Count)
+if ($DryRun -and $activeStartupItems.Count -gt 0) {
+    Write-PlanLog ("Would disable active startup item(s): {0}" -f (($activeStartupItems | ForEach-Object { $_.Name }) -join ", "))
+}
 
 if (Test-Path -LiteralPath $ConfigPath) {
     $cfgObj = Get-Content -LiteralPath $ConfigPath -Encoding UTF8 -Raw | ConvertFrom-Json
@@ -117,9 +125,17 @@ if (-not $DryRun) {
     foreach ($sc in $startupItems) {
         Copy-Item -LiteralPath $sc.FullName -Destination $BackupDir -Force
     }
+    foreach ($asc in $activeStartupItems) {
+        $disabledPath = "$($asc.FullName).disabled"
+        if (Test-Path -LiteralPath $disabledPath) {
+            $disabledPath = "$($asc.FullName).disabled-$((Get-Date).ToString('yyyyMMdd-HHmmss'))"
+        }
+        Move-Item -LiteralPath $asc.FullName -Destination $disabledPath -Force
+        Write-PlanLog "Disabled active startup item: $($asc.Name) -> $([System.IO.Path]::GetFileName($disabledPath))"
+    }
 
     # Stop watchdog tasks before supervisors so nothing respawns during cutover.
-    foreach ($t in $inventory.tasks | Where-Object { $_.TaskName -ne $TaskName }) {
+    foreach ($t in @($inventory.tasks | Where-Object { $_ -and $_.TaskName -and $_.TaskName -ne $TaskName })) {
         Disable-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction SilentlyContinue | Out-Null
     }
 
@@ -128,7 +144,12 @@ if (-not $DryRun) {
         throw "rclone-winmgr.exe not found at $exePath"
     }
 
-    $action = New-ScheduledTaskAction -Execute $exePath -Argument ('--config "{0}"' -f $ConfigPath) -WorkingDirectory $InstallDir
+    $rclonePath = Join-Path $InstallDir "rclone.exe"
+    $taskArgs = ('--config "{0}"' -f $ConfigPath)
+    if (Test-Path -LiteralPath $rclonePath) {
+        $taskArgs = ('--config "{0}" --rclone "{1}"' -f $ConfigPath, $rclonePath)
+    }
+    $action = New-ScheduledTaskAction -Execute $exePath -Argument $taskArgs -WorkingDirectory $InstallDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0)

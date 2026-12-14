@@ -458,7 +458,7 @@ func TestFileRemoveWithRecycleBin(t *testing.T) {
 
 	opt := vfscommon.Opt
 	opt.CacheMode = vfscommon.CacheModeFull
-	opt.WriteBack = 10 * time.Second
+	opt.WriteBack = fs.Duration(10 * time.Second)
 	opt.RecycleBin = true
 	r, vfs := newTestVFSOpt(t, &opt)
 
@@ -481,6 +481,7 @@ func TestFileRemoveWithRecycleBin(t *testing.T) {
 	// 2. Modified cached file with remote object (f.o != nil)
 	remoteItem := r.WriteObject(context.Background(), "cloudmodified.txt", "old cloud", t1)
 	r.CheckRemoteItems(t, remoteItem)
+	vfs.FlushDirCache()
 	fh, err = vfs.OpenFile("cloudmodified.txt", os.O_RDWR|os.O_TRUNC, 0666)
 	require.NoError(t, err)
 	_, err = fh.Write([]byte("new modified local"))
@@ -497,6 +498,7 @@ func TestFileRemoveWithRecycleBin(t *testing.T) {
 	// 3. Cloud-only clean file (not cached locally): must remove remotely without downloading
 	cloudOnly := r.WriteObject(context.Background(), "cloudonly.txt", "remote only", t1)
 	r.CheckRemoteItems(t, cloudOnly)
+	vfs.FlushDirCache()
 	node, err = vfs.Stat("cloudonly.txt")
 	require.NoError(t, err)
 	require.NoError(t, node.Remove())
@@ -505,6 +507,7 @@ func TestFileRemoveWithRecycleBin(t *testing.T) {
 
 	// 4. Recycle failure must block deletion and preserve rescue copy and remote
 	cloudFail := r.WriteObject(context.Background(), "failkeep.txt", "keep remote", t1)
+	vfs.FlushDirCache()
 	fh, err = vfs.OpenFile("failkeep.txt", os.O_RDWR|os.O_TRUNC, 0666)
 	require.NoError(t, err)
 	_, err = fh.Write([]byte("keep local"))
