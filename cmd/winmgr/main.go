@@ -1,0 +1,163 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+func main() {
+	var (
+		configPath     = flag.String("config", defaultConfigPath(), "path to mounts.json")
+		rclonePath     = flag.String("rclone", "rclone", "path to rclone executable")
+		rcloneConfPath = flag.String("rclone-config", "", "path to rclone.conf")
+		noTray         = flag.Bool("no-tray", false, "run without Windows system tray UI")
+	)
+	flag.Parse()
+
+	mutexHandle, acquired, err := AcquireSingleInstanceMutex()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "winmgr mutex failed: %v\n", err)
+		os.Exit(1)
+	}
+	if !acquired {
+		// Existing instance was notified to raise its Dashboard window.
+		return
+	}
+	defer func() { _ = mutexHandle }()
+
+	cfg, err := LoadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config %q: %v\n", *configPath, err)
+		os.Exit(1)
+	}
+
+	mgr, err := NewManager(*configPath, cfg, *rclonePath, *rcloneConfPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init manager: %v\n", err)
+		os.Exit(1)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 5*time.Second)
+	mgr.ProbeSupportedFlags(probeCtx)
+	cancelProbe()
+
+	sessionTTL, err := time.ParseDuration(cfg.Manager.SessionTTL)
+	if err != nil || sessionTTL <= 0 {
+		sessionTTL = 8 * time.Hour
+	}
+	pairingTTL, err := time.ParseDuration(cfg.Manager.PairingTTL)
+	if err != nil || pairingTTL <= 0 {
+		pairingTTL = 30 * time.Second
+	}
+	sec := NewSecurityManager(cfg.Manager.ListenAddr, sessionTTL, pairingTTL)
+
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+
+	var tray *TrayHost
+	quitApp := func() {
+		sec.RevokeAll()
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = mgr.ShutdownAll(shutdownCtx, false)
+		cancelShutdown()
+		if tray != nil {
+			tray.Close()
+		}
+		cancelApp()
+	}
+
+	wui := NewWebUI(mgr, sec, func(pairingID, code string) {
+		if tray != nil {
+			tray.RequestPairingApproval(pairingID, code)
+		}
+	}, quitApp)
+
+	if !*noTray {
+		tray = NewTrayHost(mgr, sec, cfg.Manager.ListenAddr, quitApp)
+	}
+
+	ln, err := net.Listen("tcp", cfg.Manager.ListenAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s failed: %v\n", cfg.Manager.ListenAddr, err)
+		os.Exit(1)
+	}
+
+	httpSrv := &http.Server{
+		Handler:           wui.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if srvErr := httpSrv.Serve(ln); srvErr != nil && !errors.Is(srvErr, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "http serve error: %v\n", srvErr)
+		}
+	}()
+
+	for _, mc := range cfg.Mounts {
+		if mc.Enabled {
+			_ = mgr.StartMount(appCtx, mc.ID)
+		}
+	}
+
+	// Background 5-minute health loop when SSE dashboard clients are closed.
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-appCtx.Done():
+				return
+			case <-ticker.C:
+				if wui.ActiveSSEClients() == 0 {
+					mgr.PollOnce(appCtx)
+					if tray != nil {
+						tray.Refresh()
+					}
+				}
+			}
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-sigCh:
+			quitApp()
+		case <-appCtx.Done():
+		}
+	}()
+
+	if tray != nil {
+		if err := tray.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "tray run error: %v\n", err)
+		}
+	} else {
+		<-appCtx.Done()
+	}
+
+	httpCloseCtx, cancelHTTP := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = httpSrv.Shutdown(httpCloseCtx)
+	cancelHTTP()
+}
+
+func defaultConfigPath() string {
+	exe, err := os.Executable()
+	if err == nil {
+		candidate := filepath.Join(filepath.Dir(exe), "mounts.json")
+		if _, stErr := os.Stat(candidate); stErr == nil {
+			return candidate
+		}
+	}
+	if appData := os.Getenv("LocalAppData"); appData != "" {
+		return filepath.Join(appData, "rclone-winmgr", "mounts.json")
+	}
+	return "mounts.json"
+}

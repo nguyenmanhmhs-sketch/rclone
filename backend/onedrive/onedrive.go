@@ -84,6 +84,7 @@ var (
 
 	scopeAccess             = fs.SpaceSepList{"Files.Read", "Files.ReadWrite", "Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "offline_access"}
 	scopeAccessWithoutSites = fs.SpaceSepList{"Files.Read", "Files.ReadWrite", "Files.Read.All", "Files.ReadWrite.All", "offline_access"}
+	scopeAccessMinimal      = fs.SpaceSepList{"Files.Read", "Files.ReadWrite", "offline_access"}
 
 	// When using client credential OAuth flow, scope of .default is required in order
 	// to use the permissions configured for the application within the tenant
@@ -261,6 +262,16 @@ request on their own.`,
 			Default:  false,
 			Advanced: true,
 			Hide:     fs.OptionHideBoth,
+		}, {
+			Name:     "minimal_scopes",
+			Help:     "Use minimal user-level scopes (Files.Read Files.ReadWrite offline_access) instead of tenant-wide scopes.",
+			Default:  false,
+			Advanced: true,
+		}, {
+			Name:     "use_pkce",
+			Help:     "Use OAuth2 PKCE (S256) for public-client browser authentication without a client secret.",
+			Default:  false,
+			Advanced: true,
 		}, {
 			Name: "expose_onenote_files",
 			Help: `Set to make OneNote files show up in directory listings.
@@ -620,8 +631,15 @@ func makeOauthConfig(ctx context.Context, opt *Options) (*oauthutil.Config, erro
 
 	// Set the scopes
 	oauthConfig.Scopes = opt.AccessScopes
-	if opt.DisableSitePermission {
+	if opt.MinimalScopes {
+		oauthConfig.Scopes = scopeAccessMinimal
+	} else if opt.DisableSitePermission {
 		oauthConfig.Scopes = scopeAccessWithoutSites
+	}
+
+	if opt.UsePKCE {
+		oauthConfig.UsePKCE = true
+		oauthConfig.AuthStyle = oauth2.AuthStyleInParams
 	}
 
 	// Construct the auth URLs
@@ -653,18 +671,19 @@ func Config(ctx context.Context, name string, m configmap.Mapper, conf fs.Config
 	}
 	_, graphURL := getRegionURL(m)
 
+	oauthCfg, err := makeOauthConfig(ctx, opt)
+	if err != nil {
+		return nil, err
+	}
+
 	// Check to see if this is the start of the state machine execution
 	if conf.State == "" {
-		conf, err := makeOauthConfig(ctx, opt)
-		if err != nil {
-			return nil, err
-		}
 		return oauthutil.ConfigOut("choose_type", &oauthutil.Options{
-			OAuth2Config: conf,
+			OAuth2Config: oauthCfg,
 		})
 	}
 
-	oAuthClient, _, err := oauthutil.NewClient(ctx, name, m, oauthConfig)
+	oAuthClient, _, err := oauthutil.NewClient(ctx, name, m, oauthCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure OneDrive: %w", err)
 	}
@@ -825,6 +844,8 @@ type Options struct {
 	DriveType               string               `config:"drive_type"`
 	RootFolderID            string               `config:"root_folder_id"`
 	DisableSitePermission   bool                 `config:"disable_site_permission"`
+	MinimalScopes           bool                 `config:"minimal_scopes"`
+	UsePKCE                 bool                 `config:"use_pkce"`
 	ClientCredentials       bool                 `config:"client_credentials"`
 	AccessScopes            fs.SpaceSepList      `config:"access_scopes"`
 	Tenant                  string               `config:"tenant"`
@@ -938,10 +959,21 @@ var retryErrorCodes = []int{
 	509, // Bandwidth Limit Exceeded
 }
 
+const maxUploadSessionAttempts = 3
+
 var (
 	gatewayTimeoutError     sync.Once
 	errAsyncJobAccessDenied = errors.New("async job failed - access denied")
+	errUploadSessionExpired = errors.New("upload session expired")
 )
+
+func isItemNotFoundError(err error) bool {
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorInfo.Code == "itemNotFound"
+	}
+	return false
+}
 
 // shouldRetry returns a boolean as to whether this resp and err
 // deserve to be retried.  It returns the err as a convenience
@@ -2866,6 +2898,9 @@ func (o *Object) getPosition(ctx context.Context, url string) (pos int64, err er
 	}
 	err = o.fs.pacer.Call(func() (bool, error) {
 		resp, err = client.CallJSON(ctx, &opts, nil, &info)
+		if err != nil && resp != nil && resp.StatusCode == http.StatusNotFound {
+			return false, fserrors.NoLowLevelRetryError(fmt.Errorf("%w: %w", errUploadSessionExpired, err))
+		}
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
@@ -2930,7 +2965,7 @@ func (o *Object) uploadFragment(ctx context.Context, url string, start int64, to
 			return true, fmt.Errorf("retry this chunk skipping %d bytes: %w", skip, err)
 		} else if err != nil && resp != nil && resp.StatusCode == http.StatusNotFound {
 			fs.Debugf(o, "Received 404 error: upload session not found - not retrying: %v", err)
-			return false, fserrors.NoLowLevelRetryError(err)
+			return false, fserrors.NoLowLevelRetryError(fmt.Errorf("%w: %w", errUploadSessionExpired, err))
 		}
 		if err != nil {
 			return shouldRetry(ctx, resp, err)
@@ -2969,20 +3004,35 @@ func (o *Object) cancelUploadSession(ctx context.Context, url string) (err error
 	return o.fs.checkPreauthRetired(url, resp, err)
 }
 
-// uploadMultipart uploads a file using multipart upload
-// if there is metadata, it will be set at the same time, except for permissions, which must be set after (if present and enabled).
-func (o *Object) uploadMultipart(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (info *api.Item, err error) {
-	size := src.Size()
-	modTime := src.ModTime(ctx)
-	if size <= 0 {
-		return nil, errors.New("unknown-sized upload not supported")
+func rewindOrReopenUploadSource(ctx context.Context, currentIn io.Reader, src fs.ObjectInfo, expectedSize int64, prevCloser io.Closer) (io.Reader, io.Closer, error) {
+	if prevCloser != nil {
+		_ = prevCloser.Close()
 	}
+	if seeker, ok := currentIn.(io.Seeker); ok {
+		if _, err := seeker.Seek(0, io.SeekStart); err == nil {
+			if src.Size() != expectedSize {
+				return nil, nil, fserrors.NoRetryError(fmt.Errorf("upload source size changed from %d to %d", expectedSize, src.Size()))
+			}
+			return currentIn, nil, nil
+		}
+	}
+	if srcObj := fs.UnWrapObjectInfo(src); srcObj != nil {
+		if srcObj.Size() != expectedSize {
+			return nil, nil, fserrors.NoRetryError(fmt.Errorf("upload source size changed from %d to %d", expectedSize, srcObj.Size()))
+		}
+		reopened, err := srcObj.Open(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return reopened, reopened, nil
+	}
+	return nil, nil, fserrors.NoRetryError(errors.New("upload session expired and source is not seekable or reopenable"))
+}
 
-	// Create upload session
-	fs.Debugf(o, "Starting multipart upload")
+func (o *Object) uploadMultipartAttempt(ctx context.Context, in io.Reader, src fs.ObjectInfo, modTime time.Time, size int64, options ...fs.OpenOption) (info *api.Item, metadata fs.Metadata, bytesRead bool, reachedEnd bool, fallbackSinglepart bool, err error) {
 	session, metadata, err := o.createUploadSession(ctx, src, modTime)
 	if err != nil {
-		return nil, err
+		return nil, metadata, false, false, false, err
 	}
 	uploadURL := returnedURL(session.UploadURL)
 
@@ -2992,15 +3042,18 @@ func (o *Object) uploadMultipart(ctx context.Context, in io.Reader, src fs.Objec
 	if o.fs.urlAuthFor(uploadURL) == urlAuthSharePoint {
 		if _, err = o.getPosition(ctx, uploadURL); err != nil {
 			if !errors.Is(err, errPreauthRetired) || size >= int64(maxSinglePartSize) {
-				return nil, err
+				return nil, metadata, false, false, false, err
 			}
 			fs.Debugf(o, "Uploading in a single part as the upload session can't be used: %v", err)
-			return o.uploadSinglepart(ctx, in, src, options...)
+			return nil, metadata, false, false, true, nil
 		}
 	}
 
-	// Cancel the session if something went wrong
+	// Cancel the session if something went wrong and the session has not already 404'd.
 	defer atexit.OnError(&err, func() {
+		if errors.Is(err, errUploadSessionExpired) {
+			return
+		}
 		fs.Debugf(o, "Cancelling multipart upload: %v", err)
 		cancelErr := o.cancelUploadSession(ctx, uploadURL)
 		if cancelErr != nil {
@@ -3008,7 +3061,6 @@ func (o *Object) uploadMultipart(ctx context.Context, in io.Reader, src fs.Objec
 		}
 	})()
 
-	// Upload the chunks
 	remaining := size
 	position := int64(0)
 	for remaining > 0 {
@@ -3016,25 +3068,127 @@ func (o *Object) uploadMultipart(ctx context.Context, in io.Reader, src fs.Objec
 		// Buffer the chunk in memory from the global pool so it can be
 		// re-sent (or partly re-sent after a 416) on retry
 		rw := multipart.NewRW()
-		_, err = io.CopyN(rw, in, n)
-		if err != nil {
+		_, copyErr := io.CopyN(rw, in, n)
+		bytesRead = true
+		if copyErr != nil {
 			_ = rw.Close()
-			if err == io.EOF {
-				err = fmt.Errorf("expected %d bytes in input, but got %d: %w", size, position, io.ErrUnexpectedEOF)
+			if copyErr == io.EOF {
+				copyErr = fmt.Errorf("expected %d bytes in input, but got %d: %w", size, position, io.ErrUnexpectedEOF)
 			}
-			return nil, err
+			err = copyErr
+			return nil, metadata, bytesRead, false, false, err
 		}
 		fs.Debugf(o, "Uploading segment %d/%d size %d", position, size, n)
 		info, err = o.uploadFragment(ctx, uploadURL, position, size, rw, n, options...)
 		closeErr := rw.Close()
 		if err != nil {
-			return nil, err
+			reachedEnd = remaining == n
+			return nil, metadata, bytesRead, reachedEnd, false, err
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			err = closeErr
+			return nil, metadata, bytesRead, false, false, err
 		}
 		remaining -= n
 		position += n
+	}
+	return info, metadata, bytesRead, true, false, nil
+}
+
+// uploadMultipart uploads a file using multipart upload
+// if there is metadata, it will be set at the same time, except for permissions, which must be set after (if present and enabled).
+func (o *Object) uploadMultipart(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (info *api.Item, err error) {
+	size := src.Size()
+	modTime := src.ModTime(ctx)
+	if size <= 0 {
+		return nil, errors.New("unknown-sized upload not supported")
+	}
+
+	fs.Debugf(o, "Starting multipart upload")
+	currentIn := in
+	var reopenedCloser io.Closer
+	defer func() {
+		if reopenedCloser != nil {
+			_ = reopenedCloser.Close()
+		}
+	}()
+
+	var metadata fs.Metadata
+	flushedStaleDir := false
+	needResetSource := false
+
+	for attempt := 1; attempt <= maxUploadSessionAttempts; attempt++ {
+		if needResetSource {
+			currentIn, reopenedCloser, err = rewindOrReopenUploadSource(ctx, currentIn, src, size, reopenedCloser)
+			if err != nil {
+				return nil, err
+			}
+			needResetSource = false
+		}
+
+		var bytesRead, reachedEnd, fallbackSinglepart bool
+		info, metadata, bytesRead, reachedEnd, fallbackSinglepart, err = o.uploadMultipartAttempt(ctx, currentIn, src, modTime, size, options...)
+		if fallbackSinglepart {
+			return o.uploadSinglepart(ctx, currentIn, src, options...)
+		}
+		if err == nil {
+			break
+		}
+
+		if bytesRead {
+			needResetSource = true
+		}
+
+		// Handle stale dirCache parent ID on session creation without creating missing folders.
+		if !bytesRead && isItemNotFoundError(err) && o.fs.dirCache != nil && !flushedStaleDir && attempt < maxUploadSessionAttempts {
+			parentDir := path.Dir(o.remote)
+			if parentDir == "." {
+				parentDir = ""
+			}
+			if parentDir == "" {
+				o.fs.dirCache.ResetRoot()
+				if _, rootErr := o.fs.dirCache.RootID(ctx, false); rootErr == nil {
+					flushedStaleDir = true
+					continue
+				}
+			} else {
+				o.fs.dirCache.FlushDir(parentDir)
+				if _, dirErr := o.fs.dirCache.FindDir(ctx, parentDir, false); dirErr == nil {
+					flushedStaleDir = true
+					continue
+				}
+			}
+			return nil, fserrors.NoRetryError(err)
+		}
+
+		// Verify destination before recreating if the last fragment expired ambiguously.
+		if errors.Is(err, errUploadSessionExpired) && reachedEnd {
+			existing, _, metaErr := o.fs.readMetaDataForPath(ctx, o.rootPath())
+			if metaErr == nil && existing != nil && existing.ID != "" {
+				if existing.Size == size {
+					info = existing
+					err = nil
+					break
+				}
+				return nil, fserrors.NoRetryError(fmt.Errorf("upload session expired on final chunk and destination size %d != %d", existing.Size, size))
+			}
+			if metaErr != nil && !isItemNotFoundError(metaErr) && !errors.Is(metaErr, fs.ErrorObjectNotFound) {
+				return nil, metaErr
+			}
+		}
+
+		if !errors.Is(err, errUploadSessionExpired) {
+			return nil, err
+		}
+		if attempt >= maxUploadSessionAttempts {
+			return nil, fserrors.NoRetryError(fmt.Errorf("upload session expired after %d attempts: %w", attempt, err))
+		}
+		fs.Debugf(o, "Upload session expired on attempt %d/%d, recreating session", attempt, maxUploadSessionAttempts)
+	}
+
+	info, err = o.verifyUploadedItem(ctx, info, size)
+	if err != nil {
+		return nil, err
 	}
 
 	err = o.setMetaData(info)
@@ -3081,6 +3235,11 @@ func (o *Object) uploadSinglepart(ctx context.Context, in io.Reader, src fs.Obje
 		return nil, err
 	}
 
+	info, err = o.verifyUploadedItem(ctx, info, size)
+	if err != nil {
+		return nil, err
+	}
+
 	err = o.setMetaData(info)
 	if err != nil {
 		return nil, err
@@ -3094,6 +3253,20 @@ func (o *Object) uploadSinglepart(ctx context.Context, in io.Reader, src fs.Obje
 		err = o.setMetaData(info)
 	}
 	return info, err
+}
+
+func (o *Object) verifyUploadedItem(ctx context.Context, info *api.Item, expectedSize int64) (*api.Item, error) {
+	if info == nil || info.ID == "" {
+		return nil, fserrors.RetryError(errors.New("uploaded item missing metadata or ID"))
+	}
+	if expectedSize > 0 && info.Size == 0 {
+		refetched, _, err := o.fs.readMetaDataForPathRelativeToID(ctx, info.GetID(), "")
+		if err == nil && refetched != nil && refetched.Size > 0 {
+			return refetched, nil
+		}
+		return nil, fserrors.RetryError(fmt.Errorf("uploaded item reported 0 bytes for %d-byte source", expectedSize))
+	}
+	return info, nil
 }
 
 // Update the object with the contents of the io.Reader, modTime and size

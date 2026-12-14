@@ -46,8 +46,9 @@ type Cache struct {
 	fcache     fs.Fs                // fs for the cache directory
 	fcacheMeta fs.Fs                // fs for the cache metadata directory
 	opt        *vfscommon.Options   // vfs Options
-	root       string               // root of the cache directory
-	metaRoot   string               // root of the cache metadata directory
+	root        string               // root of the cache directory
+	metaRoot    string               // root of the cache metadata directory
+	recycleRoot string               // local staging root for recycle bin moves
 	hashType   hash.Type            // hash to use locally and remotely
 	hashOption *fs.HashesOption     // corresponding OpenOption
 	writeback  *writeback.WriteBack // holds Items for writeback
@@ -117,14 +118,15 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 
 	// Create the cache object
 	c := &Cache{
-		ctx:        ctx,
-		fremote:    fremote,
-		fcache:     fdata,
-		fcacheMeta: fmeta,
-		opt:        opt,
-		root:       dataOSPath,
-		metaRoot:   metaOSPath,
-		item:       make(map[string]*Item),
+		ctx:         ctx,
+		fremote:     fremote,
+		fcache:      fdata,
+		fcacheMeta:  fmeta,
+		opt:         opt,
+		root:        dataOSPath,
+		metaRoot:    metaOSPath,
+		recycleRoot: filepath.Join(parentOSPath, "recycle-staging"),
+		item:        make(map[string]*Item),
 		errItems:   make(map[string]error),
 		hashType:   hashType,
 		hashOption: hashOption,
@@ -158,9 +160,10 @@ func (c *Cache) Stats() (out rc.Params) {
 	out["pathMeta"] = c.metaRoot
 	out["hashType"] = c.hashType
 
-	uploadsInProgress, uploadsQueued := c.writeback.Stats()
+	uploadsInProgress, uploadsQueued, uploadsPaused := c.writeback.StatsWithPaused()
 	out["uploadsInProgress"] = uploadsInProgress
 	out["uploadsQueued"] = uploadsQueued
+	out["uploadsPaused"] = uploadsPaused
 
 	c.mu.Lock()
 	defer c.mu.Unlock()

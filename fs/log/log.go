@@ -2,6 +2,7 @@
 package log
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -42,6 +44,11 @@ var OptionsInfo = fs.Options{{
 	Name:    "log_file_compress",
 	Default: false,
 	Help:    "If set, compress rotated log files using gzip.",
+	Groups:  "Logging",
+}, {
+	Name:    "log_file_utf8_bom",
+	Default: false,
+	Help:    "Write UTF-8 BOM (0xEF 0xBB 0xBF) once at the start of new non-JSON log files",
 	Groups:  "Logging",
 }, {
 	Name:    "log_format",
@@ -83,6 +90,7 @@ type Options struct {
 	MaxBackups           int           `config:"log_file_max_backups"` // Max backups of log file
 	MaxAge               fs.Duration   `config:"log_file_max_age"`     // Max age of log file
 	Compress             bool          `config:"log_file_compress"`    // Set to compress log file
+	UTF8BOM              bool          `config:"log_file_utf8_bom"`    // Write UTF-8 BOM at the start of new non-JSON log files
 	Format               logFormat     `config:"log_format"`           // Comma separated list of log format options
 	UseSyslog            bool          `config:"syslog"`               // Use Syslog for logging
 	SyslogFacility       string        `config:"syslog_facility"`      // Facility for syslog, e.g. KERN,USER,...
@@ -224,36 +232,9 @@ func InitLogging() {
 
 	// Log file output
 	if Opt.File != "" {
-		var w io.Writer
-		if Opt.MaxSize < 0 {
-			// No log rotation - just open the file as normal
-			// We'll capture tracebacks like this too.
-			f, err := os.OpenFile(Opt.File, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0640)
-			if err != nil {
-				fs.Fatalf(nil, "Failed to open log file: %v", err)
-			}
-			redirectStderr(f)
-			w = f
-		} else {
-			// Round with a minimum of 1 if set
-			round := func(x float64) int {
-				if x <= 0 {
-					return 0
-				} else if x <= 1 {
-					return 1
-				}
-				return int(x + 0.5)
-			}
-			// Log rotation active
-			f := &lumberjack.Logger{
-				Filename:   Opt.File,
-				MaxSize:    round(float64(Opt.MaxSize) / float64(fs.Mebi)), // MiB
-				MaxBackups: Opt.MaxBackups,
-				MaxAge:     round(time.Duration(Opt.MaxAge).Hours() / 24), // Days
-				Compress:   Opt.Compress,
-				LocalTime:  true, // format log file names in localtime
-			}
-			w = f
+		w, err := openLogFileWriter(&Opt, ci.UseJSONLog)
+		if err != nil {
+			fs.Fatalf(nil, "Failed to open log file: %v", err)
 		}
 		Handler.setWriter(w)
 	}
@@ -301,4 +282,107 @@ func InitLogging() {
 // Redirected returns true if the log has been redirected from stdout
 func Redirected() bool {
 	return Opt.UseSyslog || Opt.File != ""
+}
+
+var utf8BOMBytes = []byte{0xEF, 0xBB, 0xBF}
+
+type logRotator interface {
+	Rotate() error
+}
+
+type utf8BOMWriter struct {
+	mu       sync.Mutex
+	path     string
+	w        io.Writer
+	rotator  logRotator
+	maxBytes int64
+}
+
+func (bw *utf8BOMWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+
+	st, statErr := os.Stat(bw.path)
+	if os.IsNotExist(statErr) || (statErr == nil && st.Size() == 0) {
+		if !bytes.HasPrefix(p, utf8BOMBytes) {
+			if _, err := bw.w.Write(utf8BOMBytes); err != nil {
+				return 0, err
+			}
+		}
+	} else if statErr == nil && bw.rotator != nil && bw.maxBytes > 0 && st.Size()+int64(len(p)) > bw.maxBytes {
+		if err := bw.rotator.Rotate(); err == nil {
+			if !bytes.HasPrefix(p, utf8BOMBytes) {
+				if _, err := bw.w.Write(utf8BOMBytes); err != nil {
+					return 0, err
+				}
+			}
+		}
+	}
+	return bw.w.Write(p)
+}
+
+func (bw *utf8BOMWriter) Close() error {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	if c, ok := bw.w.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+func openLogFileWriter(opt *Options, useJSONLog bool) (io.Writer, error) {
+	var base io.Writer
+	var rotator logRotator
+	var maxBytes int64
+
+	if opt.MaxSize < 0 {
+		// No log rotation - just open the file as normal
+		// We'll capture tracebacks like this too.
+		f, err := os.OpenFile(opt.File, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0640)
+		if err != nil {
+			return nil, err
+		}
+		redirectStderr(f)
+		base = f
+	} else {
+		round := func(x float64) int {
+			if x <= 0 {
+				return 0
+			} else if x <= 1 {
+				return 1
+			}
+			return int(x + 0.5)
+		}
+		maxMB := round(float64(opt.MaxSize) / float64(fs.Mebi))
+		lj := &lumberjack.Logger{
+			Filename:   opt.File,
+			MaxSize:    maxMB, // MiB
+			MaxBackups: opt.MaxBackups,
+			MaxAge:     round(time.Duration(opt.MaxAge).Hours() / 24), // Days
+			Compress:   opt.Compress,
+			LocalTime:  true, // format log file names in localtime
+		}
+		base = lj
+		rotator = lj
+		if maxMB == 0 {
+			maxBytes = 100 * int64(fs.Mebi)
+		} else {
+			maxBytes = int64(maxMB) * int64(fs.Mebi)
+		}
+	}
+
+	isJSON := useJSONLog || (opt.Format&logFormatJSON != 0)
+	if !opt.UTF8BOM || isJSON {
+		return base, nil
+	}
+
+	return &utf8BOMWriter{
+		path:     opt.File,
+		w:        base,
+		rotator:  rotator,
+		maxBytes: maxBytes,
+	}, nil
 }

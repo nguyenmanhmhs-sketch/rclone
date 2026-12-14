@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rclone-winmgr</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="status-dot" class="dot gray" aria-hidden="true"></span>
+      <div>
+        <h1>rclone-winmgr</h1>
+        <p id="summary-label" class="muted">Đang chờ ghép phiên</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="btn-theme" type="button" class="btn small" title="Đổi giao diện Sáng/Tối">Sáng/Tối</button>
+      <button id="btn-quit" type="button" class="btn small danger">Thoát êm</button>
+    </div>
+  </header>
+
+  <section id="pairing-panel" class="card pairing-panel">
+    <h2>Xác nhận ghép phiên từ System Tray</h2>
+    <p class="muted">Để ngăn trang web lạ điều khiển ổ đĩa, vui lòng bấm yêu cầu ghép phiên rồi xác nhận đúng mã 6 ký tự trên hộp thoại Tray.</p>
+    <div class="pair-row">
+      <code id="pair-code" class="pair-code">------</code>
+      <button id="btn-pair-start" type="button" class="btn primary">Bắt đầu ghép phiên</button>
+      <button id="btn-pair-claim" type="button" class="btn" disabled>Hoàn tất kết nối</button>
+    </div>
+    <p id="pair-status" class="muted"></p>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="Điều hướng">
+    <button class="tab active" role="tab" aria-selected="true" data-tab="overview">Tổng quan</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="queue">Hàng đợi <span id="queue-badge" class="badge">0</span></button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="oauth">OAuth</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="config">Cấu hình</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="trash">Thùng rác</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="logs">Nhật ký</button>
+  </nav>
+
+  <main id="app-main" class="content hidden">
+    <section id="tab-overview" class="tab-panel active">
+      <div id="global-stats" class="card stats-row">
+        <span id="stat-speed">Tốc độ TB: Chưa đo</span>
+        <span id="stat-queue">Hàng đợi: 0</span>
+      </div>
+      <div id="mounts-list" class="stack"></div>
+    </section>
+
+    <section id="tab-queue" class="tab-panel">
+      <div class="card row-between">
+        <strong>Tạm dừng cần xử lý / Đang đẩy</strong>
+        <button id="btn-retry-all" type="button" class="btn small">Đẩy lại nhóm đủ điều kiện</button>
+      </div>
+      <div id="queue-list" class="stack"></div>
+    </section>
+
+    <section id="tab-oauth" class="tab-panel">
+      <div class="card stack">
+        <h2>Đăng nhập OAuth trình duyệt (PKCE S256)</h2>
+        <p class="muted">Mở luồng PKCE riêng trên cổng loopback 53682. Không thu <code>client_secret</code> hay dán cookie từ DevTools.</p>
+        <label>Ổ đĩa / Remote
+          <select id="oauth-mount"></select>
+        </label>
+        <label>Client ID công khai (tùy chọn)
+          <input id="oauth-client-id" type="text" placeholder="Để trống nếu dùng mặc định" />
+        </label>
+        <label class="check-line">
+          <input id="oauth-minimal" type="checkbox" />
+          <span>Dùng phạm vi tối thiểu (<code>Files.Read Files.ReadWrite offline_access</code>)</span>
+        </label>
+        <div class="row-gap">
+          <button id="btn-pkce-start" type="button" class="btn primary">Tạo liên kết PKCE</button>
+        </div>
+        <div id="pkce-result" class="muted"></div>
+      </div>
+    </section>
+
+    <section id="tab-config" class="tab-panel">
+      <div class="card stack">
+        <div class="row-between">
+          <h2>Cấu hình từng ổ</h2>
+          <span id="cfg-version" class="muted">v0</span>
+        </div>
+        <p class="muted"><code>hard_delete</code> luôn khóa <code>false</code> để bảo vệ Thùng rác OneDrive.</p>
+        <label>Chọn ổ đĩa
+          <select id="cfg-mount"></select>
+        </label>
+        <div class="grid-2">
+          <label>Cache Max Size <input id="cfg-cache-size" type="text" /></label>
+          <label>Cache Max Age <input id="cfg-cache-age" type="text" /></label>
+          <label>WriteBack <input id="cfg-write-back" type="text" /></label>
+          <label>Max Tries <input id="cfg-max-tries" type="number" min="0" /></label>
+          <label>TPS Limit <input id="cfg-tps" type="number" min="0" /></label>
+          <label>TPS Burst <input id="cfg-tps-burst" type="number" min="0" /></label>
+        </div>
+        <label class="check-line"><input id="cfg-enabled" type="checkbox" /> <span>Tự khởi động khi mở app</span></label>
+        <label class="check-line"><input id="cfg-recycle" type="checkbox" /> <span>Bật <code>--vfs-recycle-bin</code> (chỉ khi binary hỗ trợ)</span></label>
+        <label class="check-line"><input id="cfg-bom" type="checkbox" /> <span>Bật <code>--log-file-utf8-bom</code> cho file log mới</span></label>
+        <div class="row-gap">
+          <button id="btn-cfg-dryrun" type="button" class="btn">Xem trước cờ lệnh</button>
+          <button id="btn-cfg-save" type="button" class="btn primary">Lưu cấu hình</button>
+          <button id="btn-bench-refresh" type="button" class="btn">Đo thử refresh</button>
+        </div>
+        <pre id="cfg-preview" class="codebox muted"></pre>
+      </div>
+    </section>
+
+    <section id="tab-trash" class="tab-panel">
+      <div class="card stack">
+        <h2>Thùng rác hai lớp</h2>
+        <p class="muted">Phân biệt rõ: Bản cứu hộ cục bộ (staging), Thùng rác Windows và Thùng rác đám mây.</p>
+        <div class="row-gap">
+          <button id="btn-open-wintrash" type="button" class="btn primary">Mở Thùng rác Windows</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="tab-panel">
+      <div class="card stack">
+        <div class="row-gap">
+          <select id="log-mount"></select>
+          <select id="log-level">
+            <option value="">Tất cả mức</option>
+            <option value="ERROR">ERROR</option>
+            <option value="WARNING">WARNING</option>
+            <option value="NOTICE">NOTICE</option>
+          </select>
+        </div>
+        <div class="row-gap">
+          <input id="log-query" type="search" placeholder="Tìm tiếng Việt hoặc tên tệp..." />
+          <button id="btn-log-load" type="button" class="btn">Tải log</button>
+          <button id="btn-log-zip" type="button" class="btn primary">Xuất ZIP đã lọc</button>
+        </div>
+        <pre id="log-lines" class="codebox logbox"></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer id="toast" class="toast hidden" role="status" aria-live="polite"></footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

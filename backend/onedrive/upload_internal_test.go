@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/backend/onedrive/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/rclone/rclone/lib/pacer"
@@ -447,4 +449,158 @@ func TestOpenRangeCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMakeOauthConfigPKCEAndMinimalScopes(t *testing.T) {
+	opt := &Options{
+		Region:        "global",
+		MinimalScopes: true,
+		UsePKCE:       true,
+	}
+	cfg, err := makeOauthConfig(context.Background(), opt)
+	require.NoError(t, err)
+	assert.True(t, cfg.UsePKCE)
+	assert.Equal(t, oauth2.AuthStyleInParams, cfg.AuthStyle)
+	assert.Equal(t, []string(scopeAccessMinimal), cfg.Scopes)
+}
+
+func TestVerifyUploadedItem(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"item1","name":"test.bin","size":0,"file":{}}`)
+	}))
+	defer server.Close()
+
+	f := &Fs{
+		srv:   rest.NewClient(server.Client()).SetRoot(server.URL),
+		pacer: fs.NewPacer(context.Background(), pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(5*time.Millisecond))),
+	}
+	f.opt.Region = "global"
+	o := &Object{fs: f}
+
+	_, err := o.verifyUploadedItem(context.Background(), nil, 10)
+	require.Error(t, err)
+
+	_, err = o.verifyUploadedItem(context.Background(), &api.Item{ID: ""}, 10)
+	require.Error(t, err)
+
+	_, err = o.verifyUploadedItem(context.Background(), &api.Item{ID: "item1", Size: 0}, 10)
+	require.Error(t, err)
+
+	got, err := o.verifyUploadedItem(context.Background(), &api.Item{ID: "item1", Size: 0}, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "item1", got.ID)
+
+	got, err = o.verifyUploadedItem(context.Background(), &api.Item{ID: "item1", Size: 10}, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), got.Size)
+}
+
+func TestUploadMultipartSessionExpiredRecreate(t *testing.T) {
+	content := []byte("0123456789abcdefghij")
+	var mu sync.Mutex
+	var sessionsCreated int
+	var uploaded []byte
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/root/createUploadSession":
+			sessionsCreated++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"uploadUrl":"http://%s/upload/%d","nextExpectedRanges":["0-"]}`, r.Host, sessionsCreated)
+		case r.Method == "PUT" && r.URL.Path == "/upload/1":
+			var start, end, total int64
+			_, _ = fmt.Sscanf(r.Header.Get("Content-Range"), "bytes %d-%d/%d", &start, &end, &total)
+			if start > 0 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = fmt.Fprint(w, `{"error":{"code":"itemNotFound","message":"session expired"}}`)
+				return
+			}
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = fmt.Fprintf(w, `{"nextExpectedRanges":["%d-%d"]}`, end+1, total-1)
+		case r.Method == "PUT" && r.URL.Path == "/upload/2":
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			uploaded = append(uploaded, body...)
+			w.Header().Set("Content-Type", "application/json")
+			if int64(len(uploaded)) == int64(len(content)) {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"id":"fake-id","name":"remote","size":%d,"file":{}}`, len(content))
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = fmt.Fprintf(w, `{"nextExpectedRanges":["%d-%d"]}`, len(uploaded), len(content)-1)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := rest.NewClient(server.Client()).SetRoot(server.URL)
+	f := &Fs{
+		ci:     fs.GetConfig(context.Background()),
+		srv:    client,
+		unAuth: client,
+		pacer:  fs.NewPacer(context.Background(), pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(5*time.Millisecond))),
+	}
+	f.opt.ChunkSize = 5
+	f.opt.UploadCutoff = 5
+	o := &Object{fs: f}
+
+	src := object.NewStaticObjectInfo("remote", time.Now(), int64(len(content)), true, nil, nil)
+	info, err := o.uploadMultipart(context.Background(), bytes.NewReader(content), src)
+	require.NoError(t, err)
+	assert.Equal(t, "fake-id", info.ID)
+	assert.Equal(t, 2, sessionsCreated)
+	assert.Equal(t, content, uploaded)
+}
+
+func TestUploadMultipartSessionExpiredBudgetExhausted(t *testing.T) {
+	content := []byte("0123456789")
+	var sessionsCreated int
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/root/createUploadSession":
+			sessionsCreated++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"uploadUrl":"http://%s/upload/%d","nextExpectedRanges":["0-"]}`, r.Host, sessionsCreated)
+		case r.Method == "PUT":
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"itemNotFound","message":"session expired"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := rest.NewClient(server.Client()).SetRoot(server.URL)
+	f := &Fs{
+		ci:     fs.GetConfig(context.Background()),
+		srv:    client,
+		unAuth: client,
+		pacer:  fs.NewPacer(context.Background(), pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(5*time.Millisecond))),
+	}
+	f.opt.ChunkSize = 5
+	f.opt.UploadCutoff = 5
+	o := &Object{fs: f}
+
+	src := object.NewStaticObjectInfo("remote", time.Now(), int64(len(content)), true, nil, nil)
+	_, err := o.uploadMultipart(context.Background(), bytes.NewReader(content), src)
+	require.Error(t, err)
+	assert.True(t, fserrors.IsNoRetryError(err))
+	assert.Equal(t, maxUploadSessionAttempts, sessionsCreated)
+
+	// Non-seekable stream cannot recreate session and must return NoRetryError without extra session creation.
+	sessionsCreated = 0
+	nonSeekable := struct{ io.Reader }{bytes.NewReader(content)}
+	_, err = o.uploadMultipart(context.Background(), nonSeekable, src)
+	require.Error(t, err)
+	assert.True(t, fserrors.IsNoRetryError(err))
+	assert.Equal(t, 1, sessionsCreated)
 }

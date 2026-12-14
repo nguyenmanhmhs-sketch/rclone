@@ -17,6 +17,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
@@ -670,6 +671,10 @@ func (f *File) Remove() (err error) {
 		return EROFS
 	}
 
+	if d.vfs.Opt.RecycleBin && d.vfs.cache != nil {
+		return f.removeWithRecycle(d)
+	}
+
 	// Remove the object from the cache
 	wasWriting := false
 	if d.vfs.cache != nil && d.vfs.cache.Exists(f.CachePath()) {
@@ -699,6 +704,53 @@ func (f *File) Remove() (err error) {
 		d.delObject(f.Name())
 	}
 	return err
+}
+
+func (f *File) removeWithRecycle(d *Dir) error {
+	if f.nwriters.Load() > 0 {
+		return vfscache.ErrRecycleBusy
+	}
+
+	f.muRW.Lock()
+	defer f.muRW.Unlock()
+
+	if f.nwriters.Load() > 0 {
+		return vfscache.ErrRecycleBusy
+	}
+
+	f.mu.RLock()
+	o := f.o
+	f.mu.RUnlock()
+
+	cachePath := f.CachePath()
+	stagedPath, stagedDir, err := d.vfs.cache.StageForRecycle(cachePath, o != nil)
+	if err != nil {
+		return err
+	}
+
+	if stagedPath != "" {
+		if err := vfscache.MoveToRecycleBin(stagedPath); err != nil {
+			fs.Errorf(f.Path(), "vfs recycle: failed to move %q to recycle bin (rescue copy kept at %q): %v", f.Path(), stagedPath, err)
+			return err
+		}
+		if stagedDir != "" {
+			_ = os.Remove(stagedDir)
+		}
+	}
+
+	// Cancel pending/in-progress writeback before remote removal so a racing upload cannot recreate the file.
+	d.vfs.cache.CancelWriteback(cachePath)
+
+	if o != nil {
+		if err := o.Remove(f.ctx); err != nil {
+			fs.Debugf(f._path(), "File.Remove file error after recycle staging: %v", err)
+			return err
+		}
+	}
+
+	_ = d.vfs.cache.Remove(cachePath)
+	d.delObject(f.Name())
+	return nil
 }
 
 // RemoveAll the file - same as remove for files

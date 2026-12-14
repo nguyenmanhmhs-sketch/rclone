@@ -1,0 +1,587 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+//go:embed ui/*
+var embeddedUI embed.FS
+
+// WebUI serves the embedded 6-tab Dashboard, sequence-only SSE stream, and CSRF-protected API.
+type WebUI struct {
+	mgr         *Manager
+	sec         *SecurityManager
+	onPairing   func(pairingID, code string)
+	onQuit      func()
+	cloudTrash  map[string]string
+	pollPeriod  time.Duration
+
+	activeSSE atomic.Int64
+	tickerMu  sync.Mutex
+	tickerStop chan struct{}
+}
+
+// NewWebUI constructs the local Dashboard HTTP handler.
+func NewWebUI(mgr *Manager, sec *SecurityManager, onPairing func(pairingID, code string), onQuit func()) *WebUI {
+	return &WebUI{
+		mgr:         mgr,
+		sec:         sec,
+		onPairing:   onPairing,
+		onQuit:      onQuit,
+		cloudTrash: make(map[string]string),
+		pollPeriod: 1500 * time.Millisecond,
+	}
+}
+
+// ActiveSSEClients returns the count of connected EventSource clients.
+func (wui *WebUI) ActiveSSEClients() int64 {
+	return wui.activeSSEClientsCount()
+}
+
+func (wui *WebUI) activeSSEClientsCount() int64 {
+	return wui.activeSSE.Load()
+}
+
+// Handler returns the root HTTP mux protected by SecurityManager middlewares.
+func (wui *WebUI) Handler() http.Handler {
+	sub, err := fs.Sub(embeddedUI, "ui")
+	if err != nil {
+		panic(err)
+	}
+	fileSrv := http.FileServer(http.FS(sub))
+
+	mux := http.NewServeMux()
+	mux.Handle("/", wui.sec.ProtectStatic(fileSrv))
+
+	mux.HandleFunc("/api/session/start", wui.handleSessionStart)
+	mux.HandleFunc("/api/session/claim", wui.sec.HandleSessionClaim)
+
+	mux.Handle("/api/events", wui.sec.RequireSSEAuth(http.HandlerFunc(wui.handleSSE)))
+	mux.Handle("/api/state", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleState)))
+	mux.Handle("/api/config", wui.handleConfigDispatch())
+	mux.Handle("/api/logs", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleLogs)))
+	mux.Handle("/api/logs/export", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleLogsExport)))
+	mux.Handle("/api/auth/pkce/start", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handlePKCEStart)))
+	mux.Handle("/api/trash/open", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleTrashOpen)))
+	mux.Handle("/api/app/quit", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleAppQuit)))
+
+	mux.Handle("/api/mounts/", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountAction)))
+	mux.Handle("/api/queue/", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleQueueAction)))
+	// Note: D2 forbids registering /api/auth/browser-token/import on the Dashboard.
+
+	return mux
+}
+
+func (wui *WebUI) handleSessionStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !wui.sec.checkHostAndHeaders(w, r) {
+		return
+	}
+	if !wui.sec.checkOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	id, code, exp, err := wui.sec.StartPairing(r.UserAgent())
+	if err != nil {
+		http.Error(w, "failed to create pairing", http.StatusInternalServerError)
+		return
+	}
+	if wui.onPairing != nil {
+		wui.onPairing(id, code)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pairingId": id,
+		"code":      code,
+		"expiresAt": exp.UTC().Format(time.RFC3339),
+	})
+}
+
+func (wui *WebUI) acquireSSEPoller() {
+	if wui.activeSSE.Add(1) == 1 {
+		wui.tickerMu.Lock()
+		if wui.tickerStop == nil {
+			stop := make(chan struct{})
+			wui.tickerStop = stop
+			period := wui.pollPeriod
+			if period <= 0 {
+				period = 1500 * time.Millisecond
+			}
+			go func() {
+				ticker := time.NewTicker(period)
+				defer ticker.Stop()
+				wui.mgr.PollOnce(context.Background())
+				for {
+					select {
+					case <-stop:
+						return
+					case <-ticker.C:
+						wui.mgr.PollOnce(context.Background())
+					}
+				}
+			}()
+		}
+		wui.tickerMu.Unlock()
+	}
+}
+
+func (wui *WebUI) releaseSSEPoller() {
+	if wui.activeSSE.Add(-1) == 0 {
+		wui.tickerMu.Lock()
+		if wui.tickerStop != nil {
+			close(wui.tickerStop)
+			wui.tickerStop = nil
+		}
+		wui.tickerMu.Unlock()
+	}
+}
+
+func (wui *WebUI) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+
+	wui.acquireSSEPoller()
+	defer wui.releaseSSEPoller()
+
+	sub := wui.mgr.Subscribe()
+	defer wui.mgr.Unsubscribe(sub)
+
+	_, _, summary := wui.mgr.Snapshot()
+	// Sequence-only notification over cookie-authenticated SSE (no file names, logs, or secrets).
+	_, _ = fmt.Fprintf(w, "id: %d\nevent: update\ndata: {\"seq\":%d}\n\n", summary.Seq, summary.Seq)
+	flusher.Flush()
+
+	sessionCheck := time.NewTicker(10 * time.Second)
+	defer sessionCheck.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-sessionCheck.C:
+			if _, valid := wui.sec.lookupSession(r); !valid {
+				return
+			}
+		case seq, open := <-sub:
+			if !open {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "id: %d\nevent: update\ndata: {\"seq\":%d}\n\n", seq, seq)
+			flusher.Flush()
+		}
+	}
+}
+
+func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	_, runtimes, summary := wui.mgr.Snapshot()
+	var pkce *PKCEChallenge
+	if wui.mgr.auth != nil {
+		pkce = wui.mgr.auth.Status()
+	}
+	wui.mgr.mu.RLock()
+	flags := wui.mgr.supportedFlags
+	wui.mgr.mu.RUnlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary":        summary,
+		"mounts":         runtimes,
+		"pkce":           pkce,
+		"supportedFlags": flags,
+	})
+}
+
+func (wui *WebUI) handleConfigDispatch() http.Handler {
+	getHandler := wui.sec.RequireReadAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfg, _, _ := wui.mgr.Snapshot()
+		wui.mgr.mu.RLock()
+		flags := wui.mgr.supportedFlags
+		wui.mgr.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"config":         cfg,
+			"supportedFlags": flags,
+		})
+	}))
+	putHandler := wui.sec.RequireWriteAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ExpectedVersion int    `json:"expectedVersion"`
+			Config          Config `json:"config"`
+			DryRun          bool   `json:"dryRun"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid config JSON", http.StatusBadRequest)
+			return
+		}
+		if err := req.Config.Validate(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.DryRun {
+			wui.mgr.mu.RLock()
+			flags := wui.mgr.supportedFlags
+			confPath := wui.mgr.rcloneConfPath
+			wui.mgr.mu.RUnlock()
+
+			preview := make(map[string][]string, len(req.Config.Mounts))
+			for _, mc := range req.Config.Mounts {
+				args, err := BuildMountArgs(mc, req.Config.Manager, confPath, flags)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				preview[mc.ID] = args
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"dryRun": true,
+				"args":   preview,
+			})
+			return
+		}
+
+		updated, err := wui.mgr.UpdateConfig(req.ExpectedVersion, &req.Config)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"config": updated,
+		})
+	}))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			getHandler.ServeHTTP(w, r)
+		case http.MethodPut:
+			putHandler.ServeHTTP(w, r)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+func (wui *WebUI) handleMountAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/mounts/")
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	mountID, action := parts[0], parts[1]
+
+	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+
+	switch action {
+	case "toggle":
+		var req struct {
+			Enabled bool `json:"enabled"`
+			Force   bool `json:"force"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		if err := wui.mgr.ToggleMount(r.Context(), mountID, req.Enabled, req.Force); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case "refresh":
+		var req struct {
+			Dir       string `json:"dir"`
+			Recursive bool   `json:"recursive"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := wui.mgr.RefreshCache(r.Context(), mountID, req.Dir, req.Recursive); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case "bench-delta":
+		var req struct {
+			Dir string `json:"dir"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := wui.mgr.BenchRefresh(r.Context(), mountID, req.Dir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	case "open":
+		_, runtimes, _ := wui.mgr.Snapshot()
+		for _, rt := range runtimes {
+			if rt.Config.ID == mountID {
+				if err := OpenDriveFolder(rt.Config.DriveLetter + `\`); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+			}
+		}
+		http.NotFound(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (wui *WebUI) handleQueueAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/queue/")
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	mountID, action := parts[0], parts[1]
+
+	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+
+	switch action {
+	case "retry":
+		var req struct {
+			ItemID     uint64 `json:"itemId"`
+			ProcessSeq uint64 `json:"processSeq"`
+			Force      bool   `json:"force"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ItemID == 0 {
+			http.Error(w, "itemId is required", http.StatusBadRequest)
+			return
+		}
+		if err := wui.mgr.RetryQueueItem(r.Context(), mountID, req.ItemID, req.ProcessSeq, req.Force); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case "retry-all":
+		var req struct {
+			ProcessSeq uint64 `json:"processSeq"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		retried, skipped, err := wui.mgr.RetryEligiblePaused(r.Context(), mountID, req.ProcessSeq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"retried": retried, "skipped": skipped})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (wui *WebUI) handlePKCEStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		MountID       string `json:"mountId"`
+		ClientID      string `json:"clientId"`
+		MinimalScopes bool   `json:"minimalScopes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MountID == "" {
+		http.Error(w, "mountId is required", http.StatusBadRequest)
+		return
+	}
+	_, runtimes, _ := wui.mgr.Snapshot()
+	var remote string
+	for _, rt := range runtimes {
+		if rt.Config.ID == req.MountID {
+			remote = rt.Config.Remote
+			break
+		}
+	}
+	if remote == "" {
+		http.Error(w, "unknown mountId", http.StatusNotFound)
+		return
+	}
+	if req.ClientID == "" {
+		req.ClientID = "b15665d9-eda6-4092-8539-0eec376afd59"
+	}
+	scopes := []string{"Files.Read", "Files.ReadWrite", "Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "offline_access"}
+	if req.MinimalScopes {
+		scopes = []string{"Files.Read", "Files.ReadWrite", "offline_access"}
+	}
+	ch, err := wui.mgr.auth.Start(remote, req.ClientID, "", defaultOAuthRedirectURI, scopes)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, ch)
+}
+
+func (wui *WebUI) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	mountID := q.Get("mountId")
+	level := q.Get("level")
+	search := q.Get("q")
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+
+	_, runtimes, _ := wui.mgr.Snapshot()
+	var logPath string
+	for _, rt := range runtimes {
+		if rt.Config.ID == mountID {
+			logPath = rt.Config.LogFile
+			break
+		}
+	}
+	if logPath == "" {
+		http.Error(w, "mountId or log file not configured", http.StatusNotFound)
+		return
+	}
+	lines, err := ReadLogs(logPath, limit, level, search)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeJSON(w, http.StatusOK, map[string]any{"lines": []string{}})
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lines": lines})
+}
+
+func (wui *WebUI) handleLogsExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tmpDir, err := os.MkdirTemp("", "winmgr-diag-*")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	zipPath := filepath.Join(tmpDir, "rclone-winmgr-diagnostics.zip")
+	if err := wui.mgr.ExportDiagnostics(zipPath); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	data, err := os.ReadFile(zipPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="rclone-winmgr-diagnostics.zip"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (wui *WebUI) handleTrashOpen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Target  string `json:"target"`
+		MountID string `json:"mountId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid body", http.StatusBadRequest)
+		return
+	}
+	switch req.Target {
+	case "windows":
+		if err := OpenRecycleBinFolder(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case "cloud":
+		cloudURL := wui.cloudTrash[req.MountID]
+		if cloudURL == "" {
+			http.Error(w, "cloud recycle bin URL is not verified for this mount", http.StatusPreconditionFailed)
+			return
+		}
+		if err := OpenApprovedURL(cloudURL); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		http.Error(w, "unsupported trash target", http.StatusBadRequest)
+	}
+}
+
+func (wui *WebUI) handleAppQuit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	errs := wui.mgr.ShutdownAll(ctx, req.Force)
+	if len(errs) > 0 {
+		msgMap := make(map[string]string, len(errs))
+		for id, err := range errs {
+			msgMap[id] = err.Error()
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":     false,
+			"errors": msgMap,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if wui.onQuit != nil {
+		go wui.onQuit()
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

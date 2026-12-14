@@ -6,17 +6,26 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
 const (
 	maxUploadDelay = 5 * time.Minute // max delay between upload attempts
+	maxErrorLen    = 512
+)
+
+var (
+	sanitizeBearerRe = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*`)
+	sanitizeQueryRe  = regexp.MustCompile(`(?i)((?:tempauth|sig|code|access_token|refresh_token|client_secret)=)([^&\s"']+)`)
 )
 
 // PutFn is the interface that item provides to store the data
@@ -74,6 +83,9 @@ type writeBackItem struct {
 	putFn     PutFn              // To write the object data
 	tries     int                // number of times we have tried to upload
 	delay     time.Duration      // delay between upload attempts
+	paused    bool               // true if retries halted waiting for intervention
+	errorKind string             // classified error kind when paused or failing
+	lastError string             // sanitized last upload error
 }
 
 // A writeBackItems implements a priority queue by implementing
@@ -268,6 +280,14 @@ func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putF
 			// We are uploading already so cancel the upload
 			wb._cancelUpload(wbItem)
 		}
+		if wbItem.paused {
+			wbItem.paused = false
+			wbItem.errorKind = ""
+			wbItem.lastError = ""
+			wbItem.tries = 0
+			wbItem.delay = time.Duration(wb.opt.WriteBack)
+		}
+		wb._pushItem(wbItem)
 		// Kick the timer on
 		wb.items._update(wbItem, wb._newExpiry())
 	}
@@ -334,8 +354,10 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	}
 
 	wbItem.name = name
-	// Kick the timer on
-	wb.items._update(wbItem, wb._newExpiry())
+	if wbItem.onHeap {
+		// Kick the timer on
+		wb.items._update(wbItem, wb._newExpiry())
+	}
 
 	wb._resetTimer()
 }
@@ -363,21 +385,29 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	wb.uploads--
 
 	if err != nil {
-		// FIXME should this have a max number of transfer attempts?
-		wbItem.delay *= 2
-		if wbItem.delay > maxUploadDelay {
-			wbItem.delay = maxUploadDelay
-		}
 		if errors.Is(err, context.Canceled) {
 			fs.Infof(wbItem.name, "vfs cache: upload canceled")
 			// Upload was cancelled so reset timer
 			wbItem.delay = time.Duration(wb.opt.WriteBack)
+			wb._pushItem(wbItem)
+			wb.items._update(wbItem, time.Now().Add(wbItem.delay))
+		} else if wb.opt.WriteBackMaxTries > 0 && (fserrors.IsNoRetryError(err) || fserrors.IsFatalError(err) || wbItem.tries >= wb.opt.WriteBackMaxTries) {
+			wbItem.paused = true
+			wbItem.errorKind = classifyWriteBackError(err)
+			wbItem.lastError = sanitizeWriteBackError(err)
+			fs.Errorf(wbItem.name, "vfs cache: pausing upload try #%d (%s): %s", wbItem.tries, wbItem.errorKind, wbItem.lastError)
 		} else {
+			wbItem.delay *= 2
+			if wbItem.delay > maxUploadDelay {
+				wbItem.delay = maxUploadDelay
+			}
+			wbItem.errorKind = classifyWriteBackError(err)
+			wbItem.lastError = sanitizeWriteBackError(err)
 			fs.Errorf(wbItem.name, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, err)
+			// push the item back on the queue for retry
+			wb._pushItem(wbItem)
+			wb.items._update(wbItem, time.Now().Add(wbItem.delay))
 		}
-		// push the item back on the queue for retry
-		wb._pushItem(wbItem)
-		wb.items._update(wbItem, time.Now().Add(wbItem.delay))
 	} else {
 		fs.Infof(wbItem.name, "vfs cache: upload succeeded try #%d", wbItem.tries)
 		// show that we are done with the item
@@ -467,9 +497,20 @@ func (wb *WriteBack) processItems(ctx context.Context) {
 
 // Stats return the number of uploads in progress and queued
 func (wb *WriteBack) Stats() (uploadsInProgress, uploadsQueued int) {
+	uploadsInProgress, uploadsQueued, _ = wb.StatsWithPaused()
+	return uploadsInProgress, uploadsQueued
+}
+
+// StatsWithPaused returns active uploads, queued uploads, and paused uploads.
+func (wb *WriteBack) StatsWithPaused() (uploadsInProgress, uploadsQueued, uploadsPaused int) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
-	return wb.uploads, len(wb.items)
+	for _, item := range wb.lookup {
+		if item.paused {
+			uploadsPaused++
+		}
+	}
+	return wb.uploads, len(wb.items), uploadsPaused
 }
 
 // QueueInfo is information about an item queued for upload, returned
@@ -482,6 +523,9 @@ type QueueInfo struct {
 	Tries     int     `json:"tries"`     // number of times we have tried to upload
 	Delay     float64 `json:"delay"`     // delay between upload attempts (s)
 	Uploading bool    `json:"uploading"` // true if item is being uploaded
+	Paused    bool    `json:"paused,omitempty"`
+	ErrorKind string  `json:"errorKind,omitempty"`
+	LastError string  `json:"lastError,omitempty"`
 }
 
 // Queue return info about the current upload queue
@@ -502,6 +546,9 @@ func (wb *WriteBack) Queue() []QueueInfo {
 			Tries:     wbItem.tries,
 			Delay:     wbItem.delay.Seconds(),
 			Uploading: wbItem.uploading,
+			Paused:    wbItem.paused,
+			ErrorKind: wbItem.errorKind,
+			LastError: wbItem.lastError,
 		})
 	}
 
@@ -535,6 +582,17 @@ func (wb *WriteBack) SetExpiry(id Handle, expiry time.Time, relative time.Durati
 	if !ok {
 		return ErrorIDNotFound
 	}
+	if wbItem.uploading {
+		return nil
+	}
+	if wbItem.paused {
+		wbItem.paused = false
+		wbItem.tries = 0
+		wbItem.delay = time.Duration(wb.opt.WriteBack)
+		wbItem.errorKind = ""
+		wbItem.lastError = ""
+		wb._pushItem(wbItem)
+	}
 
 	// If expiry is not supplied, use expiry of item
 	if expiry.IsZero() {
@@ -546,4 +604,31 @@ func (wb *WriteBack) SetExpiry(id Handle, expiry time.Time, relative time.Durati
 	wb.items._update(wbItem, expiry)
 	wb._resetTimer()
 	return nil
+}
+
+func classifyWriteBackError(err error) string {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "resourcelocked") || strings.Contains(msg, "423"):
+		return "locked"
+	case strings.Contains(msg, "401") || strings.Contains(msg, "403") ||
+		strings.Contains(msg, "expired_token") || strings.Contains(msg, "access denied") ||
+		strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "unauthorized"):
+		return "auth"
+	case fserrors.IsNoRetryError(err) || fserrors.IsFatalError(err) ||
+		strings.Contains(msg, "pathistoolong") || strings.Contains(msg, "invalidrequest") ||
+		strings.Contains(msg, "invalidchars") || strings.Contains(msg, "namealreadyexists"):
+		return "permanent"
+	default:
+		return "transient"
+	}
+}
+
+func sanitizeWriteBackError(err error) string {
+	s := sanitizeBearerRe.ReplaceAllString(err.Error(), `$1[REDACTED]`)
+	s = sanitizeQueryRe.ReplaceAllString(s, `$1[REDACTED]`)
+	if len(s) > maxErrorLen {
+		return s[:maxErrorLen] + "..."
+	}
+	return s
 }

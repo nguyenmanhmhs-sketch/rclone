@@ -467,6 +467,9 @@ type scopedTokenSource struct {
 func (s scopedTokenSource) Token() (*oauth2.Token, error) {
 	conf := s.ts.config.MakeClientCredentialsConfig()
 	conf.Scopes = s.scopes
+	if s.ts.config.UsePKCE && s.ts.config.ClientSecret == "" {
+		conf.AuthStyle = oauth2.AuthStyleInParams
+	}
 	if !s.ts.config.ClientCredentialFlow {
 		token, err := s.ts.Token()
 		if err != nil {

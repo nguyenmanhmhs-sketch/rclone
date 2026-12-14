@@ -14,6 +14,7 @@ import (
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/diskusage"
+	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
@@ -783,4 +784,55 @@ func TestCacheQueueSetExpiry(t *testing.T) {
 	// writeback.
 	err := c.QueueSetExpiry(123123, time.Now(), 0)
 	assert.Equal(t, writeback.ErrorIDNotFound, err)
+}
+
+func TestCacheStageForRecycle(t *testing.T) {
+	_, c := newTestCache(t)
+
+	// Case 1: complete local file (dirty or clean) is staged with verified bytes
+	item := c.Item("dir/complete.txt")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("hello recycle"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+
+	stagedPath, stagedDir, err := c.StageForRecycle("dir/complete.txt", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, stagedPath)
+	require.NotEmpty(t, stagedDir)
+	assert.Equal(t, "complete.txt", filepath.Base(stagedPath))
+	got, err := os.ReadFile(stagedPath)
+	require.NoError(t, err)
+	assert.Equal(t, "hello recycle", string(got))
+	// Original cache file must still exist after staging
+	assert.True(t, c.Exists("dir/complete.txt"))
+	_ = os.RemoveAll(stagedDir)
+
+	// Case 2: incomplete dirty file must be blocked
+	incomplete := c.Item("dir/incomplete_dirty.txt")
+	incomplete.mu.Lock()
+	incomplete.info.Dirty = true
+	incomplete.info.Size = 100
+	incomplete.info.Rs = ranges.Ranges{{Pos: 0, Size: 10}}
+	incomplete.mu.Unlock()
+	_, _, err = c.StageForRecycle("dir/incomplete_dirty.txt", true)
+	assert.ErrorIs(t, err, ErrRecycleIncompleteDirty)
+
+	// Case 3: incomplete clean file with remote skips staging (no download)
+	incompleteClean := c.Item("dir/incomplete_clean.txt")
+	incompleteClean.mu.Lock()
+	incompleteClean.info.Dirty = false
+	incompleteClean.info.Size = 100
+	incompleteClean.info.Rs = ranges.Ranges{{Pos: 0, Size: 10}}
+	incompleteClean.mu.Unlock()
+	sp, sd, err := c.StageForRecycle("dir/incomplete_clean.txt", true)
+	require.NoError(t, err)
+	assert.Empty(t, sp)
+	assert.Empty(t, sd)
+
+	// Case 4: open item is blocked as busy
+	require.NoError(t, item.Open(nil))
+	_, _, err = c.StageForRecycle("dir/complete.txt", false)
+	assert.ErrorIs(t, err, ErrRecycleBusy)
+	require.NoError(t, item.Close(nil))
 }

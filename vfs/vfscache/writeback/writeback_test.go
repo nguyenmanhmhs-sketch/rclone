@@ -13,6 +13,7 @@ import (
 	"slices"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -781,4 +782,124 @@ func TestWriteBackCancelUpload(t *testing.T) {
 	checkOnHeap(t, wb, wbItem)
 	checkInLookup(t, wb, wbItem)
 	assert.True(t, pi.cancelled)
+}
+
+func TestWriteBackFiniteTriesPauseAndResume(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	opt := vfscommon.Opt
+	opt.WriteBack = fs.Duration(5 * time.Millisecond)
+	opt.WriteBackMaxTries = 2
+	wb := New(ctx, &opt)
+
+	var attempts int
+	var mu sync.Mutex
+	pausedCh := make(chan struct{}, 1)
+	id := wb.Add(0, "locked.docx", 42, true, func(ctx context.Context) error {
+		mu.Lock()
+		attempts++
+		cur := attempts
+		mu.Unlock()
+		if cur >= 2 {
+			select {
+			case pausedCh <- struct{}{}:
+			default:
+			}
+		}
+		return errors.New("423 resourceLocked: Bearer secret_tok_999")
+	})
+
+	select {
+	case <-pausedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for writeback attempts")
+	}
+
+	require.Eventually(t, func() bool {
+		inProg, queued, paused := wb.StatsWithPaused()
+		return inProg == 0 && queued == 0 && paused == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	q := wb.Queue()
+	require.Len(t, q, 1)
+	assert.True(t, q[0].Paused)
+	assert.Equal(t, "locked", q[0].ErrorKind)
+	assert.NotContains(t, q[0].LastError, "secret_tok_999")
+	checkNotOnHeap(t, wb, wb.lookup[id])
+
+	// Resume once via SetExpiry and succeed on the next upload.
+	var muSuccess sync.Mutex
+	succeeded := false
+	wb.mu.Lock()
+	wb.lookup[id].putFn = func(ctx context.Context) error {
+		muSuccess.Lock()
+		succeeded = true
+		muSuccess.Unlock()
+		return nil
+	}
+	wb.mu.Unlock()
+
+	require.NoError(t, wb.SetExpiry(id, time.Now(), -time.Second))
+	require.Eventually(t, func() bool {
+		muSuccess.Lock()
+		defer muSuccess.Unlock()
+		return succeeded
+	}, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		inProg, queued, paused := wb.StatsWithPaused()
+		return inProg == 0 && queued == 0 && paused == 0
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestWriteBackPauseImmediateOnNoRetryAndModifyUnpauses(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// When WriteBackMaxTries == 0, legacy behavior retries even NoRetryError.
+	optLegacy := vfscommon.Opt
+	optLegacy.WriteBack = fs.Duration(5 * time.Millisecond)
+	optLegacy.WriteBackMaxTries = 0
+	wbLegacy := New(ctx, &optLegacy)
+	var legacyTries int
+	var mu sync.Mutex
+	wbLegacy.Add(0, "legacy.txt", 1, true, func(ctx context.Context) error {
+		mu.Lock()
+		legacyTries++
+		mu.Unlock()
+		return fserrors.NoRetryError(errors.New("pathIsTooLong"))
+	})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return legacyTries >= 2
+	}, 2*time.Second, 5*time.Millisecond)
+	_, _, legacyPaused := wbLegacy.StatsWithPaused()
+	assert.Equal(t, 0, legacyPaused)
+
+	// When WriteBackMaxTries > 0, NoRetryError pauses immediately on try 1.
+	opt := vfscommon.Opt
+	opt.WriteBack = fs.Duration(5 * time.Millisecond)
+	opt.WriteBackMaxTries = 10
+	wb := New(ctx, &opt)
+	id := wb.Add(0, "badname.txt", 1, true, func(ctx context.Context) error {
+		return fserrors.NoRetryError(errors.New("400 pathIsTooLong"))
+	})
+	require.Eventually(t, func() bool {
+		inProg, queued, paused := wb.StatsWithPaused()
+		return inProg == 0 && queued == 0 && paused == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, "permanent", wb.Queue()[0].ErrorKind)
+
+	// Editing the dirty file locally resets pause and schedules upload cleanly without heap panic.
+	done := make(chan struct{})
+	wb.Add(id, "badname.txt", 2, true, func(ctx context.Context) error {
+		close(done)
+		return nil
+	})
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("modified writeback item did not unpause and upload")
+	}
 }

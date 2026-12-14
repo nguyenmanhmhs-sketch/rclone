@@ -152,8 +152,18 @@ func TestConfigOauthPKCE(t *testing.T) {
 // fetched with the current refresh token, or with client credentials,
 // and that it is cached without touching the stored token.
 func TestScopedTokenSource(t *testing.T) {
-	for _, clientCredentials := range []bool{false, true} {
-		t.Run(fmt.Sprintf("clientCredentials=%v", clientCredentials), func(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		clientCredentials bool
+		usePKCE           bool
+		clientSecret      string
+		authStyle         oauth2.AuthStyle
+	}{
+		{name: "clientCredentials=false", clientCredentials: false, clientSecret: "client_secret", authStyle: oauth2.AuthStyleInParams},
+		{name: "clientCredentials=true", clientCredentials: true, clientSecret: "client_secret", authStyle: oauth2.AuthStyleInParams},
+		{name: "pkcePublicClient", clientCredentials: false, usePKCE: true, clientSecret: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			var forms []url.Values
 			tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,11 +181,12 @@ func TestScopedTokenSource(t *testing.T) {
 			ctx := Context(context.Background(), tokenServer.Client())
 			_, ts, err := NewClientWithBaseClient(ctx, "remote", m, &Config{
 				ClientID:             "client_id",
-				ClientSecret:         "client_secret",
+				ClientSecret:         tc.clientSecret,
 				TokenURL:             tokenServer.URL + "/token",
 				Scopes:               []string{"main"},
-				ClientCredentialFlow: clientCredentials,
-				AuthStyle:            oauth2.AuthStyleInParams,
+				ClientCredentialFlow: tc.clientCredentials,
+				AuthStyle:            tc.authStyle,
+				UsePKCE:              tc.usePKCE,
 			}, tokenServer.Client())
 			require.NoError(t, err)
 
@@ -190,7 +201,7 @@ func TestScopedTokenSource(t *testing.T) {
 			form := forms[0]
 			assert.Equal(t, "https://other/.default", form.Get("scope"))
 			assert.Equal(t, "client_id", form.Get("client_id"))
-			if clientCredentials {
+			if tc.clientCredentials {
 				assert.Equal(t, "client_credentials", form.Get("grant_type"))
 				assert.Empty(t, form.Get("refresh_token"))
 			} else {

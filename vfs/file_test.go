@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/rclone/rclone/fs"
@@ -14,6 +15,7 @@ import (
 	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/ranges"
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -434,4 +436,86 @@ func TestFileRename(t *testing.T) {
 
 func TestFileStructSize(t *testing.T) {
 	t.Logf("File struct has size %d bytes", unsafe.Sizeof(File{}))
+}
+
+func TestFileRemoveWithRecycleBin(t *testing.T) {
+	var recycled [][]byte
+	var recycledNames []string
+	var hookErr error
+	restore := vfscache.SetRecycleFnForTest(func(localPath string) error {
+		if hookErr != nil {
+			return hookErr
+		}
+		data, err := os.ReadFile(localPath)
+		if err != nil {
+			return err
+		}
+		recycled = append(recycled, data)
+		recycledNames = append(recycledNames, localPath)
+		return os.Remove(localPath)
+	})
+	defer restore()
+
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = 10 * time.Second
+	opt.RecycleBin = true
+	r, vfs := newTestVFSOpt(t, &opt)
+
+	// 1. Local-only dirty file (f.o == nil)
+	fh, err := vfs.OpenFile("localonly.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+	require.NoError(t, err)
+	_, err = fh.Write([]byte("local only content"))
+	require.NoError(t, err)
+	require.NoError(t, fh.Close())
+
+	node, err := vfs.Stat("localonly.txt")
+	require.NoError(t, err)
+	require.NoError(t, node.Remove())
+	_, err = vfs.Stat("localonly.txt")
+	assert.Equal(t, ENOENT, err)
+	require.Len(t, recycled, 1)
+	assert.Equal(t, "local only content", string(recycled[0]))
+	assert.Contains(t, recycledNames[0], "localonly.txt")
+
+	// 2. Modified cached file with remote object (f.o != nil)
+	remoteItem := r.WriteObject(context.Background(), "cloudmodified.txt", "old cloud", t1)
+	r.CheckRemoteItems(t, remoteItem)
+	fh, err = vfs.OpenFile("cloudmodified.txt", os.O_RDWR|os.O_TRUNC, 0666)
+	require.NoError(t, err)
+	_, err = fh.Write([]byte("new modified local"))
+	require.NoError(t, err)
+	require.NoError(t, fh.Close())
+
+	node, err = vfs.Stat("cloudmodified.txt")
+	require.NoError(t, err)
+	require.NoError(t, node.Remove())
+	r.CheckRemoteItems(t)
+	require.Len(t, recycled, 2)
+	assert.Equal(t, "new modified local", string(recycled[1]))
+
+	// 3. Cloud-only clean file (not cached locally): must remove remotely without downloading
+	cloudOnly := r.WriteObject(context.Background(), "cloudonly.txt", "remote only", t1)
+	r.CheckRemoteItems(t, cloudOnly)
+	node, err = vfs.Stat("cloudonly.txt")
+	require.NoError(t, err)
+	require.NoError(t, node.Remove())
+	r.CheckRemoteItems(t)
+	assert.Len(t, recycled, 2)
+
+	// 4. Recycle failure must block deletion and preserve rescue copy and remote
+	cloudFail := r.WriteObject(context.Background(), "failkeep.txt", "keep remote", t1)
+	fh, err = vfs.OpenFile("failkeep.txt", os.O_RDWR|os.O_TRUNC, 0666)
+	require.NoError(t, err)
+	_, err = fh.Write([]byte("keep local"))
+	require.NoError(t, err)
+	require.NoError(t, fh.Close())
+
+	hookErr = fmt.Errorf("shell aborted")
+	node, err = vfs.Stat("failkeep.txt")
+	require.NoError(t, err)
+	err = node.Remove()
+	require.Error(t, err)
+	r.CheckRemoteItems(t, cloudFail)
+	assert.True(t, vfs.cache.Exists("failkeep.txt"))
 }

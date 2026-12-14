@@ -131,6 +131,11 @@ var OptionsInfo = fs.Options{{
 	Help:    "Time to writeback files after last use when using cache",
 	Groups:  "VFS",
 }, {
+	Name:    "vfs_write_back_max_tries",
+	Default: 0,
+	Help:    "Max writeback upload attempts before pausing the item (0 = unlimited)",
+	Groups:  "VFS",
+}, {
 	Name:    "vfs_read_ahead",
 	Default: 0 * fs.Mebi,
 	Help:    "Extra read ahead over --buffer-size when using cache-mode full",
@@ -185,6 +190,11 @@ var OptionsInfo = fs.Options{{
 	Default: "",
 	Help:    "Set the extension to read metadata from.",
 	Groups:  "VFS",
+}, {
+	Name:    "vfs_recycle_bin",
+	Default: false,
+	Help:    "Move complete cached files to the OS recycle bin on remove when supported.",
+	Groups:  "VFS",
 }}
 
 func init() {
@@ -220,6 +230,7 @@ type Options struct {
 	WriteWait           fs.Duration   `config:"vfs_write_wait"`                  // time to wait for in-sequence write
 	ReadWait            fs.Duration   `config:"vfs_read_wait"`                   // time to wait for in-sequence read
 	WriteBack           fs.Duration   `config:"vfs_write_back"`                  // time to wait before writing back dirty files
+	WriteBackMaxTries   int           `config:"vfs_write_back_max_tries"`        // max writeback upload attempts before pausing (0 = unlimited)
 	ReadAhead           fs.SizeSuffix `config:"vfs_read_ahead"`                  // bytes to read ahead in cache mode "full"
 	DownloaderIdleTime  fs.Duration   `config:"vfs_cache_downloader_idle_time"`  // time a downloader can be idle before it stops
 	DownloaderMaxErrors int           `config:"vfs_cache_downloader_max_errors"` // errors a downloader tolerates before giving up
@@ -228,6 +239,7 @@ type Options struct {
 	DiskSpaceTotalSize  fs.SizeSuffix `config:"vfs_disk_space_total_size"`
 	HandleCaching       fs.Duration   `config:"vfs_handle_caching"`     // time to keep handle alive after last close
 	MetadataExtension   string        `config:"vfs_metadata_extension"` // if set respond to files with this extension with metadata
+	RecycleBin          bool          `config:"vfs_recycle_bin"`        // move complete cached files to OS recycle bin on remove
 }
 
 // Opt is the default options modified by the environment variables and command line flags
