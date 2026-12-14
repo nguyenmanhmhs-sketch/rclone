@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Deploys rclone-winmgr as the single non-elevated mount controller with legacy backup, Startup/Run inventory, and -DryRun support.
 .PARAMETER DryRun
@@ -154,6 +154,38 @@ if (-not $DryRun) {
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+
+    $iconFile = Join-Path $InstallDir "rclone.ico"
+    $iconVal = if (Test-Path -LiteralPath $iconFile) { $iconFile } else { "$exePath,0" }
+    $menuDefs = @(
+        @{ Name = "RcloneShareAnon"; Label = "Chia sẻ: link xem (ai có link)"; Cmd = ('"{0}" --action share --path "%1" --type view --scope anonymous' -f $exePath) },
+        @{ Name = "RcloneShareEdit"; Label = "Chia sẻ: link chỉnh sửa (trong tổ chức)"; Cmd = ('"{0}" --action share --path "%1" --type edit --scope organization' -f $exePath) },
+        @{ Name = "RcloneShareView"; Label = "Chia sẻ: link xem (trong tổ chức)"; Cmd = ('"{0}" --action share --path "%1" --type view --scope organization' -f $exePath) },
+        @{ Name = "RcloneTrash"; Label = "Xoá (có backup máy)"; Cmd = ('"{0}" --action trash --path "%1"' -f $exePath) }
+    )
+    foreach ($rootKey in @("HKCU:\Software\Classes\*\shell", "HKCU:\Software\Classes\Directory\shell")) {
+        if (-not (Test-Path -LiteralPath $rootKey)) {
+            New-Item -Path $rootKey -Force | Out-Null
+        }
+        foreach ($md in $menuDefs) {
+            $itemKey = "$rootKey\$($md.Name)"
+            $cmdKey = "$itemKey\command"
+            if (-not (Test-Path -LiteralPath $itemKey)) { New-Item -Path $itemKey -Force | Out-Null }
+            if (-not (Test-Path -LiteralPath $cmdKey)) { New-Item -Path $cmdKey -Force | Out-Null }
+            Set-ItemProperty -LiteralPath $itemKey -Name "MUIVerb" -Value $md.Label
+            Set-ItemProperty -LiteralPath $itemKey -Name "Icon" -Value $iconVal
+            Set-ItemProperty -LiteralPath $cmdKey -Name "(default)" -Value $md.Cmd
+        }
+        foreach ($bisyncKey in @("RcloneBisyncOff", "RcloneBisyncOn", "RcloneBisyncOpen")) {
+            $bkPath = "$rootKey\$bisyncKey"
+            if (Test-Path -LiteralPath $bkPath) {
+                Set-ItemProperty -LiteralPath $bkPath -Name "Icon" -Value $iconVal
+            }
+        }
+    }
+    Write-PlanLog "Updated HKCU Explorer context menus (RcloneShare*, RcloneTrash) to native rclone-winmgr.exe with icon $iconVal."
+} else {
+    Write-PlanLog "Would update HKCU Explorer context menus (RcloneShareAnon, RcloneShareEdit, RcloneShareView, RcloneTrash) under *\shell and Directory\shell."
 }
 
 Write-PlanLog "Completed deployment plan cleanly."

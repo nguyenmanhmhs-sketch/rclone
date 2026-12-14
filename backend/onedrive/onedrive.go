@@ -367,6 +367,11 @@ OneDrive personal free accounts can't set a password or an expiry time
 			Advanced:  true,
 			Sensitive: true,
 		}, {
+			Name:     "link_web_url",
+			Default:  false,
+			Help:     `Return the OneDrive/SharePoint web view/edit URL instead of converting file links to direct download URLs.`,
+			Advanced: true,
+		}, {
 			Name:    "hash_type",
 			Default: "auto",
 			Help: `Specify the hash in use for the backend.
@@ -857,6 +862,7 @@ type Options struct {
 	LinkScope               string               `config:"link_scope"`
 	LinkType                string               `config:"link_type"`
 	LinkPassword            string               `config:"link_password"`
+	LinkWebURL              bool                 `config:"link_web_url"`
 	HashType                string               `config:"hash_type"`
 	AVOverride              bool                 `config:"av_override"`
 	Delta                   bool                 `config:"delta"`
@@ -2315,6 +2321,9 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 	}
 
 	shareURL := result.Link.WebURL
+	if f.opt.LinkWebURL {
+		return shareURL, nil
+	}
 
 	// Convert share link to direct download link if target is not a folder
 	// Not attempting to do the conversion for regional versions, just to be safe

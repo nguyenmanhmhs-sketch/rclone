@@ -137,6 +137,7 @@ func mount(VFS *vfs.VFS, mountPath string, opt *mountlib.Options) (<-chan error,
 	fsys := NewFS(VFS, opt)
 	fsys.mountpoint = mountpoint
 	host := fuse.NewFileSystemHost(fsys)
+	fsys.host = host
 	host.SetCapReaddirPlus(true) // only works on Windows
 	if opt.CaseInsensitive.Valid {
 		host.SetCapCaseInsensitive(opt.CaseInsensitive.Value)

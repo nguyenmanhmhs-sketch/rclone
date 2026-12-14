@@ -20,8 +20,35 @@ func main() {
 		rclonePath     = flag.String("rclone", "rclone", "path to rclone executable")
 		rcloneConfPath = flag.String("rclone-config", "", "path to rclone.conf")
 		noTray         = flag.Bool("no-tray", false, "run without Windows system tray UI")
+		action         = flag.String("action", "", "optional one-shot shell action: share or trash")
+		targetPath     = flag.String("path", "", "target path for shell action")
+		linkType       = flag.String("type", "view", "share link type: view or edit")
+		linkScope      = flag.String("scope", "organization", "share link scope: organization or anonymous")
+		linkExpire     = flag.String("expire", "", "optional share link expiration")
+		quiet          = flag.Bool("quiet", false, "suppress GUI dialog for share action")
+		noUI           = flag.Bool("no-ui", false, "suppress GUI dialog for trash action")
 	)
 	flag.Parse()
+
+	switch *action {
+	case "share":
+		os.Exit(runShareAction(shareRequest{
+			ConfigPath:   *configPath,
+			RclonePath:   *rclonePath,
+			RcloneConfig: *rcloneConfPath,
+			TargetPath:   *targetPath,
+			LinkType:     *linkType,
+			Scope:        *linkScope,
+			Expire:       *linkExpire,
+			Quiet:        *quiet,
+		}))
+	case "trash":
+		os.Exit(runTrashAction(trashRequest{
+			ConfigPath: *configPath,
+			TargetPath: *targetPath,
+			NoUI:       *noUI,
+		}))
+	}
 
 	mutexHandle, acquired, err := AcquireSingleInstanceMutex()
 	if err != nil {

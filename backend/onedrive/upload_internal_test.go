@@ -18,6 +18,7 @@ import (
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
@@ -603,4 +604,42 @@ func TestUploadMultipartSessionExpiredBudgetExhausted(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, fserrors.IsNoRetryError(err))
 	assert.Equal(t, 1, sessionsCreated)
+}
+
+func TestPublicLinkWebURLOption(t *testing.T) {
+	const webURL = "https://contoso-my.sharepoint.com/:w:/g/personal/user_contoso_com/Eabc123"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/root:/doc.docx":
+			_, _ = fmt.Fprint(w, `{"id":"item-1","name":"doc.docx","file":{}}`)
+		case r.Method == "POST" && r.URL.Path == "/items/item-1/createLink":
+			_, _ = fmt.Fprintf(w, `{"link":{"webUrl":%q}}`, webURL)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := rest.NewClient(server.Client()).SetRoot(server.URL)
+	f := &Fs{
+		ci:        fs.GetConfig(context.Background()),
+		srv:       client,
+		unAuth:    client,
+		driveType: driveTypeBusiness,
+		pacer:     fs.NewPacer(context.Background(), pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(5*time.Millisecond))),
+	}
+	f.dirCache = dircache.New("", "root-id", f)
+	f.opt.Region = regionGlobal
+	f.opt.LinkType = "edit"
+	f.opt.LinkScope = "organization"
+
+	link, err := f.PublicLink(context.Background(), "doc.docx", fs.DurationOff, false)
+	require.NoError(t, err)
+	assert.Equal(t, "https://contoso-my.sharepoint.com/personal/user_contoso_com/_layouts/15/download.aspx?share=Eabc123", link)
+
+	f.opt.LinkWebURL = true
+	link, err = f.PublicLink(context.Background(), "doc.docx", fs.DurationOff, false)
+	require.NoError(t, err)
+	assert.Equal(t, webURL, link)
 }

@@ -68,7 +68,7 @@ func newTestManagerFixture(t *testing.T) (*Manager, map[string]*fakeMountProc, m
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/vfs/stats":
-				_, _ = w.Write([]byte(`{"fs":"` + id + `","inUse":0,"diskCache":{"bytesUsed":1024,"files":2,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+				_, _ = w.Write([]byte(`{"fs":"` + id + `","inUse":1,"diskCache":{"bytesUsed":1024,"files":2,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
 			case "/vfs/queue":
 				_, _ = w.Write([]byte(`{"queue":[]}`))
 			case "/core/stats":
@@ -198,6 +198,9 @@ func TestManagerIndependentStopAndQueueRetrySafety(t *testing.T) {
 	benchRes, err := mgr.BenchRefresh(ctx, "y", "")
 	require.NoError(t, err)
 	assert.False(t, benchRes.DeltaFlag)
+
+	// Non-forced StopMount succeeds when inUse >= 1 (normal mounted root on Windows) and no uploads are pending.
+	require.NoError(t, mgr.StopMount(ctx, "x", false))
 }
 
 func TestManagerIsolationSameIDAcrossDrivesAndRCLoss(t *testing.T) {

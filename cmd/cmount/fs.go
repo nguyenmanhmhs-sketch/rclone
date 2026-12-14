@@ -28,6 +28,9 @@ type FS struct {
 	f          fs.Fs
 	opt        *mountlib.Options
 	mountpoint string
+	host       *fuse.FileSystemHost
+	notifyMu   sync.RWMutex
+	notifyCh   chan hostNotifyEvent
 	ready      chan (struct{})
 	mu         sync.Mutex // to protect the below
 	handles    []vfs.Handle
@@ -165,6 +168,7 @@ func (fsys *FS) stat(node vfs.Node, stat *fuse.Stat_t) (errc int) {
 // Init is called after the filesystem is ready
 func (fsys *FS) Init() {
 	defer log.Trace(fsys.f, "")("")
+	fsys.startNotifier()
 	close(fsys.ready)
 }
 
@@ -174,6 +178,7 @@ func (fsys *FS) Init() {
 func (fsys *FS) Destroy() {
 	defer log.Trace(fsys.f, "")("")
 	fsys.destroyed.Store(1)
+	fsys.stopNotifier()
 }
 
 // Getattr reads the attributes for path

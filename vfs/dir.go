@@ -287,6 +287,7 @@ func (d *Dir) changeNotify(relativePath string, entryType fs.EntryType) {
 	if entryType == fs.EntryDirectory {
 		d.invalidateDir(absPath)
 	}
+	d.vfs.emitChangeNotify(absPath, entryType)
 }
 
 // ForgetPath clears the cache for itself and all subdirectories if
@@ -306,6 +307,7 @@ func (d *Dir) ForgetPath(relativePath string, entryType fs.EntryType) {
 	if entryType == fs.EntryDirectory {
 		d.forgetDirPath(relativePath)
 	}
+	d.vfs.emitChangeNotify(absPath, entryType)
 }
 
 // walk runs a function on all cached directories. It will be called

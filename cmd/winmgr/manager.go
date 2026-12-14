@@ -437,7 +437,7 @@ func (m *Manager) StopMount(ctx context.Context, id string, force bool) error {
 				queued = stats.DiskCache.UploadsQueued
 				paused = stats.DiskCache.UploadsPaused
 			}
-			if stats.InUse > 0 || inProgress > 0 || queued > 0 || paused > 0 {
+			if inProgress > 0 || queued > 0 || paused > 0 {
 				m.mu.Lock()
 				if rt.State == StateStopping {
 					rt.State = StateDegraded

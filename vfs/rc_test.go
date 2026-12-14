@@ -288,3 +288,70 @@ func TestRcStats(t *testing.T) {
 	assert.Equal(t, 1, out["metadataCache"].(rc.Params)["dirs"])
 	assert.Equal(t, vfs.Opt, out["opt"].(vfscommon.Options))
 }
+
+func TestVFSChangeNotifyHook(t *testing.T) {
+	type event struct {
+		path      string
+		entryType fs.EntryType
+	}
+	var pollNotify func(string, fs.EntryType)
+	initialInterval := make(chan struct{})
+	r, vfs, _ := newTestPollVFS(t, func(_ context.Context, notifyFn func(string, fs.EntryType), pollInterval <-chan time.Duration) {
+		pollNotify = notifyFn
+		go func() {
+			<-pollInterval
+			close(initialInterval)
+			for range pollInterval {
+			}
+		}()
+	})
+	<-initialInterval
+
+	got := make(chan event, 10)
+	vfs.SetChangeNotify(func(relativePath string, entryType fs.EntryType) {
+		got <- event{path: relativePath, entryType: entryType}
+	})
+
+	pollNotify("folder/changed.txt", fs.EntryObject)
+	select {
+	case ev := <-got:
+		assert.Equal(t, event{path: "folder/changed.txt", entryType: fs.EntryObject}, ev)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for backend ChangeNotify hook")
+	}
+
+	forgetCall := rc.Calls.Get("vfs/forget")
+	require.NotNil(t, forgetCall)
+	_, err := forgetCall.Fn(context.Background(), rc.Params{
+		"fs":  fs.ConfigString(r.Fremote),
+		"dir": "sub/dir",
+	})
+	require.NoError(t, err)
+	select {
+	case ev := <-got:
+		assert.Equal(t, event{path: "sub/dir", entryType: fs.EntryDirectory}, ev)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for vfs/forget hook")
+	}
+
+	refreshCall := rc.Calls.Get("vfs/refresh")
+	require.NotNil(t, refreshCall)
+	_, err = refreshCall.Fn(context.Background(), rc.Params{
+		"fs": fs.ConfigString(r.Fremote),
+	})
+	require.NoError(t, err)
+	select {
+	case ev := <-got:
+		assert.Equal(t, event{path: "", entryType: fs.EntryDirectory}, ev)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for vfs/refresh hook")
+	}
+
+	vfs.SetChangeNotify(nil)
+	pollNotify("ignored.txt", fs.EntryObject)
+	select {
+	case ev := <-got:
+		t.Fatalf("unexpected notification after clearing hook: %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+}

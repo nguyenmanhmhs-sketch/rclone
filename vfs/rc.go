@@ -133,6 +133,7 @@ func rcRefresh(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 			result[""] = err.Error()
 		} else {
 			result[""] = "OK"
+			vfs.emitChangeNotify("", fs.EntryDirectory)
 		}
 	} else {
 		for k, v := range in {
@@ -154,6 +155,7 @@ func rcRefresh(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 						result[path] = err.Error()
 					} else {
 						result[path] = "OK"
+						vfs.emitChangeNotify(strings.Trim(path, "/"), fs.EntryDirectory)
 					}
 				}
 			} else {
@@ -205,6 +207,7 @@ func rcForget(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	forgotten := []string{}
 	if len(in) == 0 {
 		root.ForgetAll()
+		vfs.emitChangeNotify("", fs.EntryDirectory)
 	} else {
 		for k, v := range in {
 			path, ok := v.(string)

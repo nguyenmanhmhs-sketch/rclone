@@ -190,6 +190,8 @@ type VFS struct {
 	usage       *fs.Usage
 	pollMu      sync.Mutex
 	pollChan    chan time.Duration
+	notifyMu    sync.RWMutex
+	notifyFn    func(relativePath string, entryType fs.EntryType)
 	inUse       atomic.Int32 // count of number of opens
 }
 
@@ -1035,6 +1037,22 @@ func (vfs *VFS) CreateSymlink(oldname, newname string) (node Node, err error) {
 func (vfs *VFS) Symlink(oldname, newname string) error {
 	_, err := vfs.CreateSymlink(oldname, newname)
 	return err
+}
+
+// SetChangeNotify registers a callback invoked when cached paths are invalidated or refreshed.
+func (vfs *VFS) SetChangeNotify(fn func(relativePath string, entryType fs.EntryType)) {
+	vfs.notifyMu.Lock()
+	vfs.notifyFn = fn
+	vfs.notifyMu.Unlock()
+}
+
+func (vfs *VFS) emitChangeNotify(relativePath string, entryType fs.EntryType) {
+	vfs.notifyMu.RLock()
+	fn := vfs.notifyFn
+	vfs.notifyMu.RUnlock()
+	if fn != nil {
+		fn(relativePath, entryType)
+	}
 }
 
 // Return true if name represents a metadata file
