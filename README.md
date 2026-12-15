@@ -11,11 +11,36 @@
 
 <p align="center">
   <a href="https://github.com/nguyenmanhmhs-sketch/rclone/releases/latest"><strong>⬇ Tải bản cài đặt mới nhất (GitHub Releases)</strong></a> ·
-  <a href="#cài-đặt-nhanh">Cài đặt nhanh</a> ·
+  <a href="#vì-sao-cần-rclone-cloud-drive">Vấn đề &amp; So sánh</a> ·
   <a href="#tính-năng-cốt-lõi">Tính năng cốt lõi</a> ·
+  <a href="#cài-đặt-nhanh">Cài đặt nhanh</a> ·
   <a href="#hướng-dẫn-sử-dụng">Hướng dẫn sử dụng</a> ·
-  <a href="#lưu-ý-quan-trọng">Lưu ý quan trọng</a>
+  <a href="#lưu-ý--giới-hạn-cần-biết">Lưu ý &amp; Giới hạn</a>
 </p>
+
+---
+
+## Vì sao cần rClone Cloud Drive?
+
+Nếu bạn đang quản lý cùng lúc **OneDrive Cá nhân**, **OneDrive Doanh nghiệp** và các thư viện **SharePoint Online**, cả ứng dụng OneDrive mặc định của Microsoft lẫn `rclone` dòng lệnh gốc đều có những bất tiện lớn:
+
+### 1. Khó khăn của App OneDrive mặc định (Microsoft)
+- **Không hỗ trợ Linux**: Người dùng Ubuntu / Linux Mint không có app OneDrive chính chủ.
+- **Gò bó đa tài khoản & SharePoint**: Khó gắn nhiều tài khoản cá nhân song song hoặc tách riêng từng thư viện SharePoint / thư mục con thành các ổ đĩa riêng (`X:`, `Y:`, `Z:`...).
+- **Nặng máy & khó kiểm soát ổ**: Kho SharePoint lớn (hàng trăm GB – nhiều TB) dễ làm đầy ổ `C:`, thiếu quyền sắp xếp ưu tiên, ẩn ổ ít dùng hoặc cố định chữ cái ổ theo ý muốn.
+
+### 2. Lỗi & thiếu sót khi dùng `rclone mount` gốc trực tiếp
+Từ thực tế vận hành `rclone` trên Windows, bản CLI gốc thiếu lớp điều khiển khiến người dùng thường gặp:
+- **Phải dùng dòng lệnh & nhiều script rời rạc**: Tự viết config, tự nhớ cờ VFS, không có giao diện theo dõi tệp đang tải lên hay lỗi đồng bộ.
+- **Upload session chết bị kẹt vĩnh viễn**: Khi mạng chập chờn hoặc mất phiên trên SharePoint (`upload session was not found`), `rclone` gốc lặp thử lại mãi trên cùng URL đã hỏng khiến hàng đợi bị treo hàng chục lần mà không tự xin lại session mới.
+- **Không phân biệt lỗi & khó theo dõi**: Đánh đồng lỗi mạng tạm thời (`5xx`) với lỗi bị người khác khóa tệp (`423 LOCKED`) hoặc hết hạn đăng nhập; kiểm tra ổ đơn thuần (`Test-Path`) không phát hiện được trạng thái *"còn chữ cái ổ nhưng mất kết nối bên trong"*; log tên tệp tiếng Việt trên Windows bị lỗi font chữ (mojibake).
+- **Rủi ro phình cache & mất dữ liệu khi tắt nóng**: Quên giới hạn bộ nhớ đệm dễ gây tràn ổ `C:`; dừng tiến trình đột ngột làm dở session tải lên; mặc định xóa tệp không tự giữ bản sao vào **Thùng rác Windows**; chưa có cơ chế tắt kiểm tra sai lệch kích thước riêng cho SharePoint (vì SharePoint tự cập nhật lại thuộc tính file Office sau khi tải lên).
+
+### 3. Cách rClone Cloud Drive giải quyết
+**rClone Cloud Drive** gom toàn bộ thành **một ứng dụng duy nhất có giao diện đồ họa**, xử lý sẵn tất cả điểm nghẽn trên:
+- Tự khởi tạo bộ nhớ đệm có giới hạn dung lượng & tự dọn tệp cũ, tự bật giữ bản sao vào **Thùng rác hệ thống + Thùng rác Microsoft**, sửa encoding log UTF-8 tiếng Việt.
+- Phân loại lỗi rõ ràng (tạm thời / hết hạn phiên / tệp đang bị khóa), hàng đợi quan sát trực quan và chờ xả hết tệp đang tải trước khi thoát ứng dụng.
+- Thăm dò sức khỏe ổ theo thời gian thực qua API cục bộ (`--rc`), tự đồng bộ trạng thái ra giao diện và biểu tượng khay hệ thống.
 
 ---
 
@@ -71,8 +96,11 @@ Tải bản cài đặt mới nhất tại trang **[GitHub Releases](https://git
 
 ---
 
-## Lưu ý quan trọng
+## Lưu ý & Giới hạn cần biết
 
+- **Giới hạn kiến trúc ổ đĩa ảo (VFS) so với OneDrive Sync Client**:
+  - `rClone Cloud Drive` hoạt động theo cơ chế **gắn ổ đĩa ảo từ đám mây (VFS)** — rất tối ưu để truy cập kho tài liệu lớn (SharePoint, kho lưu trữ) mà không ngốn dung lượng ổ cứng.
+  - Tuy nhiên, ứng dụng **không hỗ trợ đồng sửa thời gian thực (co-authoring)** trong Word/Excel khi 2 người cùng mở đồng thời 1 file, và khi sửa 1 tệp lớn sẽ tải lại cả tệp (thay vì đồng bộ theo block nhỏ). Với các tệp Word/Excel cần nhiều người cùng sửa trực tiếp một lúc, nên mở trực tiếp trên trình duyệt hoặc dùng OneDrive Client cho riêng thư mục đó.
 - **Kết nối & bảo mật**: Ứng dụng kết nối trực tiếp tới Microsoft Graph / OneDrive bằng tài khoản của chính bạn; mọi cấu hình & token được lưu cục bộ trên máy cá nhân (`%LOCALAPPDATA%\rclone-winmgr` trên Windows hoặc `~/.config/rclone-cloud-drive` trên Linux).
 - **Quản lý dung lượng đệm cục bộ**: Tệp mở/chỉnh sửa gần đây được lưu đệm để mở nhanh hơn (mặc định tối đa `20 GB`, có thể điều chỉnh từ `5 GB` – `100 GB` trong **Cài đặt ⚙**).
 - **Tránh tắt nóng khi đang tải lên**: Nếu vừa lưu nhiều tệp lớn vào ổ đám mây, hãy nhìn trạng thái ở **Trang chủ / Hoạt động** hoặc chọn **Thoát ứng dụng** ở menu khay hệ thống để ứng dụng xả nốt hàng đợi tải lên trước khi tắt máy.
