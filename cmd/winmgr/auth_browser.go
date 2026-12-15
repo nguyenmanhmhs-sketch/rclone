@@ -512,7 +512,7 @@ func (am *PKCEAuthManager) handleCallback(w http.ResponseWriter, r *http.Request
 	if cbErr != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("<!doctype html><html><body style='font-family:Segoe UI,sans-serif;padding:24px'><h3>Xác thực chưa thành công</h3><p>" + html.EscapeString(cbErr.Error()) + "</p><p>Bạn có thể đóng tab này và thử lại trong rclone-winmgr.</p></body></html>"))
+		_, _ = w.Write([]byte("<!doctype html><html><body style='font-family:Segoe UI,sans-serif;padding:24px'><h3>Xác thực chưa thành công</h3><p>" + html.EscapeString(cbErr.Error()) + "</p><p>Bạn có thể đóng tab này và thử lại trong Cloud Drive.</p></body></html>"))
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -520,7 +520,7 @@ func (am *PKCEAuthManager) handleCallback(w http.ResponseWriter, r *http.Request
 	if display == "" {
 		display = snap.DisplayName
 	}
-	_, _ = w.Write([]byte("<!doctype html><html><head><meta charset='utf-8'><title>Đăng nhập thành công</title></head><body style='font-family:Segoe UI,sans-serif;padding:32px;text-align:center'><h2>Đăng nhập Microsoft thành công!</h2><p>" + html.EscapeString(display) + "</p><p>Bạn có thể đóng tab này và quay lại cửa sổ <strong>rclone-winmgr</strong>.</p><script>setTimeout(function(){try{window.close();}catch(e){}},1200);</script></body></html>"))
+	_, _ = w.Write([]byte("<!doctype html><html><head><meta charset='utf-8'><title>Đăng nhập thành công</title></head><body style='font-family:Segoe UI,sans-serif;padding:32px;text-align:center'><h2>Đăng nhập Microsoft thành công!</h2><p>" + html.EscapeString(display) + "</p><p>Bạn có thể đóng tab này và quay lại cửa sổ <strong>Cloud Drive</strong>.</p><script>setTimeout(function(){try{window.close();}catch(e){}},1200);</script></body></html>"))
 }
 
 // VerifyRemoteMetadata checks that the configured remote is reachable via rclone about without printing secrets.

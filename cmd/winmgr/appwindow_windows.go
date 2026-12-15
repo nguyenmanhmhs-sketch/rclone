@@ -10,7 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+var procShellExecuteW = modShell32.NewProc("ShellExecuteW")
 
 func findEdgeExecutable() string {
 	candidates := []string{
@@ -41,7 +46,7 @@ func LaunchDashboardWindow(listenAddr string) error {
 		args := []string{
 			"--app=" + targetURL,
 			"--user-data-dir=" + profileDir,
-			"--window-size=1000,660",
+			"--window-size=1060,680",
 		}
 		if err := exec.Command(edge, args...).Start(); err == nil {
 			return nil
@@ -56,6 +61,26 @@ func OpenDriveFolder(targetPath string) error {
 	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
 	if cleaned == "" || cleaned == "." {
 		return errors.New("empty path")
+	}
+	verb, err := windows.UTF16PtrFromString("open")
+	if err == nil {
+		exe, exeErr := windows.UTF16PtrFromString("explorer.exe")
+		arg, argErr := windows.UTF16PtrFromString(cleaned)
+		if exeErr == nil && argErr == nil {
+			const swShowNormal = 1
+			ret, _, callErr := procShellExecuteW.Call(
+				0,
+				uintptr(unsafe.Pointer(verb)),
+				uintptr(unsafe.Pointer(exe)),
+				uintptr(unsafe.Pointer(arg)),
+				0,
+				swShowNormal,
+			)
+			if ret > 32 {
+				return nil
+			}
+			_ = callErr
+		}
 	}
 	return exec.Command("explorer.exe", cleaned).Start()
 }

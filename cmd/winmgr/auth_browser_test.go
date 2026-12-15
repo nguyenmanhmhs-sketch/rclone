@@ -87,3 +87,56 @@ func TestInteractiveOAuthAutoOpenAndAccountCallback(t *testing.T) {
 	assert.Equal(t, "Nguyen Van A", accList[0].DisplayName)
 	assert.Equal(t, "nva@company.com", accList[0].Email)
 }
+
+func TestInteractiveOAuthOneDrivePersonalMSAFallback(t *testing.T) {
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"msa-tok","refresh_token":"msa-ref","token_type":"Bearer","expires_in":3600}`))
+		case "/me":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"UnknownError","message":""}}`))
+		case "/me/drive":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"drv-msa-1","name":"OneDrive","driveType":"personal","webUrl":"https://onedrive.live.com/?cid=abc","owner":{"user":{"id":"msa-cid-1","displayName":"Manh Personal","email":"manh.live@outlook.com"}},"quota":{"used":500,"total":5000}}`))
+		case "/me/drives":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"value":[{"id":"drv-msa-1","name":"OneDrive","driveType":"personal","webUrl":"https://onedrive.live.com/?cid=abc","quota":{"used":500,"total":5000}}]}`))
+		case "/me/photo/$value":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	store := NewRcloneConfStore(t.TempDir()+"/rclone.conf", "")
+	gc := NewGraphClient()
+	gc.authBaseURL = mockSrv.URL
+	gc.graphBaseURL = mockSrv.URL
+	accounts := NewAccountRegistry(gc, store)
+
+	am := NewPKCEAuthManager("rclone", store.ResolvePath())
+	am.graph = gc
+	am.openURLFn = func(string) error { return nil }
+	am.onCompleteFn = func(_ context.Context, ch *PKCEChallenge, tok *oauth2.Token, user GraphUser, drives []CloudDriveItem, avatar []byte, avatarCT string) (AccountSnapshot, error) {
+		return accounts.RegisterAuthenticatedAccount(context.Background(), tok, user, drives, avatar, avatarCT, ch.clientID, ch.clientSecret, ch.region, ch.tenant, ch.usePKCE, ch.minimal, "", nil), nil
+	}
+
+	ch, err := am.StartInteractiveLogin(OAuthLoginRequest{Mode: "default", RedirectURI: "http://127.0.0.1:0/"})
+	require.NoError(t, err)
+	parsedAuth, err := url.Parse(ch.AuthorizeURL)
+	require.NoError(t, err)
+	resp, err := http.Get(ch.RedirectURI + "?code=M.C530_BAY.2.U.MsaArtifacts.xyz&state=" + url.QueryEscape(parsedAuth.Query().Get("state")))
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	st := am.Status()
+	require.NotNil(t, st)
+	assert.Equal(t, "completed", st.Status)
+	assert.Equal(t, "manh.live@outlook.com", st.AccountEmail)
+	assert.Equal(t, "Manh Personal", st.AccountName)
+}

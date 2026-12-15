@@ -106,3 +106,20 @@ func TestConfigValidationAndBuildArgs(t *testing.T) {
 	cfg.Mounts[0].HardDelete = true
 	require.Error(t, cfg.Validate())
 }
+
+func TestEnsureDefaultConfigFirstRunAndPreservesExisting(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "nested", "mounts.json")
+
+	createdCfg, created, err := EnsureDefaultConfig(cfgPath)
+	require.NoError(t, err)
+	assert.True(t, created)
+	assert.Equal(t, "127.0.0.1:5588", createdCfg.Manager.ListenAddr)
+	assert.Empty(t, createdCfg.Mounts)
+
+	// Re-loading preserves the existing file and reports created=false.
+	loadedCfg, created2, err := EnsureDefaultConfig(cfgPath)
+	require.NoError(t, err)
+	assert.False(t, created2)
+	assert.Equal(t, createdCfg.Version, loadedCfg.Version)
+	assert.Equal(t, createdCfg.Manager.RCHtpasswdPath, loadedCfg.Manager.RCHtpasswdPath)
+}

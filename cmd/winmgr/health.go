@@ -39,6 +39,7 @@ type HealthResult struct {
 	VFSStats     *VFSStatsResponse
 	CoreStats    *CoreStatsResponse
 	Queue        []QueueItem
+	Transferred  []TransferredItem
 	PausedCount  int
 	AuthErrors   int
 	LockedErrors int
@@ -49,6 +50,7 @@ type HealthResult struct {
 type HealthChecker struct {
 	EnableWriteProbe bool
 	ProbeTimeout     time.Duration
+	CheckTimeout     time.Duration
 	StatPathFn       func(string) error
 }
 
@@ -83,11 +85,36 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 		return res
 	}
 
-	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	timeout := hc.CheckTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	vfsStats, err := rc.VFSStats(checkCtx)
 	if err != nil {
+		// When vfs/stats stalls on a remote SharePoint directory walk, fall back to core/stats + root stat
+		// so responsive mounts do not flash false RC-unavailable errors.
+		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+			coreCtx, cancelCore := context.WithTimeout(ctx, 3*time.Second)
+			coreStats, cErr := rc.CoreStats(coreCtx)
+			cancelCore()
+			if cErr == nil {
+				drivePath := cfg.DriveLetter
+				if len(drivePath) == 2 && drivePath[1] == ':' {
+					drivePath += string(filepath.Separator)
+				}
+				if hc.StatPathFn == nil || hc.StatPathFn(drivePath) == nil {
+					res.RCReachable = true
+					res.CoreStats = coreStats
+					res.DriveVisible = true
+					res.LatencyMS = time.Since(start).Milliseconds()
+					res.State = StateHealthy
+					return res
+				}
+			}
+		}
 		res.LatencyMS = time.Since(start).Milliseconds()
 		res.State = StateDegraded
 		res.Reason = fmt.Sprintf("RC unavailable: %v", err)
@@ -108,6 +135,25 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 	coreStats, cErr := rc.CoreStats(checkCtx)
 	if cErr == nil {
 		res.CoreStats = coreStats
+	}
+
+	if transferred, tErr := rc.CoreTransferred(checkCtx); tErr == nil && len(transferred) > 0 {
+		recent := make([]TransferredItem, 0, 10)
+		for i := len(transferred) - 1; i >= 0 && len(recent) < 10; i-- {
+			item := transferred[i]
+			if strings.TrimSpace(item.Name) == "" {
+				continue
+			}
+			// Skip noise-only read/metadata checks unless they failed.
+			if item.Checked && item.Error == "" && strings.EqualFold(item.What, "checking") {
+				continue
+			}
+			if item.Error != "" {
+				item.Error = RedactSensitive(item.Error)
+			}
+			recent = append(recent, item)
+		}
+		res.Transferred = recent
 	}
 
 	drivePath := cfg.DriveLetter

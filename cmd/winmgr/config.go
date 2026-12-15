@@ -48,6 +48,7 @@ type MountConfig struct {
 	AccountEmail       string `json:"account_email,omitempty"`
 	WebURL             string `json:"web_url,omitempty"`
 	Enabled            bool   `json:"enabled"`
+	Hidden             bool   `json:"hidden,omitempty"`
 	RCAddr             string `json:"rc_addr"`
 	CacheDir           string `json:"cache_dir"`
 	LogFile            string `json:"log_file"`
@@ -110,6 +111,9 @@ func (c *Config) Validate() error {
 		}
 		if strings.ContainsAny(m.Remote, "\r\n\x00") {
 			return fmt.Errorf("mount %q: invalid characters in remote", m.ID)
+		}
+		if strings.ContainsAny(m.Label, "\r\n\x00") {
+			return fmt.Errorf("mount %q: invalid characters in label", m.ID)
 		}
 
 		dl := strings.ToUpper(strings.TrimSpace(m.DriveLetter))
@@ -216,6 +220,39 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// EnsureDefaultConfig loads mounts.json or creates a safe loopback-bound default file on first run.
+func EnsureDefaultConfig(path string) (*Config, bool, error) {
+	cfg, err := LoadConfig(path)
+	if err == nil {
+		return cfg, false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if mkErr := os.MkdirAll(dir, 0700); mkErr != nil {
+			return nil, false, mkErr
+		}
+	}
+	def := &Config{
+		Manager: ManagerConfig{
+			ListenAddr:      "127.0.0.1:5588",
+			SessionTTL:      "8h",
+			PairingTTL:      "30s",
+			MaxLogLines:     500,
+			HealthInterval:  "5m",
+			ShutdownTimeout: "60s",
+			RCHtpasswdPath:  filepath.Join(dir, "rc.htpasswd"),
+		},
+		Mounts: []MountConfig{},
+	}
+	if err := SaveConfigAtomic(path, 0, def); err != nil {
+		return nil, false, err
+	}
+	return def, true, nil
 }
 
 // SaveConfigAtomic saves cfg using optimistic version checking and atomic rename.

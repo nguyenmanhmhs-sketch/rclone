@@ -280,10 +280,10 @@ func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
 		case "/me/drive":
 			_, _ = w.Write([]byte(`{"id":"od-web","name":"OneDrive","driveType":"business"}`))
 		case "/me/followedSites":
-			_, _ = w.Write([]byte(`{"value":[{"id":"s1","name":"Ops","displayName":"Operations","webUrl":"https://contoso.sharepoint.com/sites/Ops"}]}`))
+			_, _ = w.Write([]byte(`{"value":[{"id":"contoso.sharepoint.com,11111111,22222222","name":"Ops","displayName":"Operations","webUrl":"https://contoso.sharepoint.com/sites/Ops"}]}`))
 		case "/sites":
-			_, _ = w.Write([]byte(`{"value":[{"id":"s1","name":"Ops","displayName":"Operations","webUrl":"https://contoso.sharepoint.com/sites/Ops"}]}`))
-		case "/sites/s1/drives":
+			_, _ = w.Write([]byte(`{"value":[{"id":"contoso.sharepoint.com,11111111,22222222","name":"Ops","displayName":"Operations","webUrl":"https://contoso.sharepoint.com/sites/Ops"}]}`))
+		case "/sites/contoso.sharepoint.com,11111111,22222222/drives":
 			_, _ = w.Write([]byte(`{"value":[{"id":"lib-ops","name":"Shared Documents","driveType":"documentLibrary","webUrl":"https://contoso.sharepoint.com/sites/Ops/Shared%20Documents"}]}`))
 		case "/drives/lib-ops/root/children":
 			_, _ = w.Write([]byte(`{"value":[{"id":"f-2026","name":"2026","folder":{"childCount":2}}]}`))
@@ -385,7 +385,7 @@ func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "Operations")
 
-	rec = authedReq(http.MethodGet, "/api/accounts/"+accID+"/sites/s1/drives", "")
+	rec = authedReq(http.MethodGet, "/api/accounts/"+accID+"/sites/"+url.PathEscape("contoso.sharepoint.com,11111111,22222222")+"/drives", "")
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "lib-ops")
 
@@ -414,6 +414,54 @@ func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &attachOut))
 	require.NotEmpty(t, attachOut.Mount.Config.ID)
+
+	// Reassign Z: -> H: permanently via HTTP API (fake starter handles non-X/Y drives too).
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) {
+		used := map[string]bool{"C:": true}
+		for _, r := range reserved {
+			used[strings.ToUpper(r)] = true
+		}
+		var out []string
+		for ch := byte('Z'); ch >= 'D'; ch-- {
+			dl := string([]byte{ch, ':'})
+			if !used[dl] {
+				out = append(out, dl)
+			}
+		}
+		return out, nil
+	}
+	oldStarter2 := mgr.processStarter
+	mgr.processStarter = func(c context.Context, bin string, args []string) (MountProcess, error) {
+		for _, a := range args {
+			if a == "H:" {
+				hProc := newFakeProc(3004)
+				zSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/core/quit" {
+						_ = hProc.Kill()
+					}
+					_, _ = w.Write([]byte(`{}`))
+				})
+				return hProc, nil
+			}
+		}
+		return oldStarter2(c, bin, args)
+	}
+	rec = authedReq(http.MethodPost, "/api/mounts/"+attachOut.Mount.Config.ID+"/change-letter", `{"driveLetter":"H:"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"drive_letter":"H:"`)
+
+	// Rename, visibility toggle, and reorder endpoints work persistently.
+	rec = authedReq(http.MethodPost, "/api/mounts/"+attachOut.Mount.Config.ID+"/rename", `{"label":"Tài liệu Dự án"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"label":"Tài liệu Dự án"`)
+
+	rec = authedReq(http.MethodPost, "/api/mounts/"+attachOut.Mount.Config.ID+"/visibility", `{"hidden":true}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"hidden":true`)
+
+	rec = authedReq(http.MethodPost, "/api/mounts/"+attachOut.Mount.Config.ID+"/move", `{"direction":"up","skipHidden":false}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"mounts"`)
 
 	rec = authedReq(http.MethodPost, "/api/mounts/"+attachOut.Mount.Config.ID+"/remove", `{}`)
 	require.Equal(t, http.StatusOK, rec.Code)

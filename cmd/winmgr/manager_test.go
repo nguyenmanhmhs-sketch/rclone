@@ -108,6 +108,20 @@ func newTestManagerFixture(t *testing.T) (*Manager, map[string]*fakeMountProc, m
 		procsMu.Unlock()
 		return p, nil
 	}
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) {
+		used := map[string]bool{"C:": true}
+		for _, r := range reserved {
+			used[strings.ToUpper(r)] = true
+		}
+		var out []string
+		for ch := byte('Z'); ch >= 'D'; ch-- {
+			dl := string([]byte{ch, ':'})
+			if !used[dl] {
+				out = append(out, dl)
+			}
+		}
+		return out, nil
+	}
 	return mgr, procs, servers
 }
 
@@ -444,4 +458,164 @@ func TestAttachRemoveDisconnectAccountLifecycle(t *testing.T) {
 	for _, a := range mgr.Accounts(ctx, false) {
 		assert.NotEqual(t, accSnap.ID, a.ID)
 	}
+}
+
+func TestHealthCheckerVFSStatsTimeoutFallsBackToCoreStats(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(300 * time.Millisecond):
+			}
+			_, _ = w.Write([]byte(`{}`))
+		case "/core/stats":
+			_, _ = w.Write([]byte(`{"speed":0,"bytes":0}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	hc := NewHealthChecker(false)
+	hc.CheckTimeout = 60 * time.Millisecond
+	hc.StatPathFn = func(string) error { return nil }
+	rc := NewRCClient(strings.TrimPrefix(srv.URL, "http://"), "", "")
+
+	res := hc.Check(context.Background(), MountConfig{ID: "y", DriveLetter: "Y:"}, rc)
+	assert.Equal(t, StateHealthy, res.State)
+	assert.True(t, res.RCReachable)
+	assert.True(t, res.DriveVisible)
+}
+
+func TestChangeMountDriveLetterPermanentAndConflictCheck(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) {
+		used := map[string]bool{"C:": true}
+		for _, r := range reserved {
+			used[strings.ToUpper(r)] = true
+		}
+		var out []string
+		for ch := byte('Z'); ch >= 'D'; ch-- {
+			dl := string([]byte{ch, ':'})
+			if !used[dl] {
+				out = append(out, dl)
+			}
+		}
+		return out, nil
+	}
+	ctx := context.Background()
+	require.NoError(t, mgr.StartMount(ctx, "x"))
+	require.NoError(t, mgr.StartMount(ctx, "y"))
+
+	// Change Y: -> G: permanently while preserving X:.
+	updated, err := mgr.ChangeMountDriveLetter(ctx, "y", "G", false)
+	require.NoError(t, err)
+	assert.Equal(t, "G:", updated.Config.DriveLetter)
+	assert.False(t, updated.NeedsRestart)
+
+	// Verify G: persisted into mounts.json across config reloads.
+	reloaded, err := LoadConfig(mgr.configPath)
+	require.NoError(t, err)
+	assert.Equal(t, "G:", reloaded.Mounts[1].DriveLetter)
+
+	// Assigning X: to occupied G: or C: must fail cleanly.
+	_, err = mgr.ChangeMountDriveLetter(ctx, "x", "G:", false)
+	require.Error(t, err)
+	_, err = mgr.ChangeMountDriveLetter(ctx, "x", "C:", false)
+	require.Error(t, err)
+}
+
+func TestHealthCheckerRecentSyncedAndRedaction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"fs":"x","inUse":0,"diskCache":{"bytesUsed":10}}`))
+		case "/vfs/queue":
+			_, _ = w.Write([]byte(`{"queue":[]}`))
+		case "/core/stats":
+			_, _ = w.Write([]byte(`{"speed":0,"bytes":100}`))
+		case "/core/transferred":
+			_, _ = w.Write([]byte(`{"transferred":[{"name":"docs/a.docx","size":512,"bytes":512,"what":"transferring","timestamp":1000},{"name":"docs/bad.docx","size":128,"bytes":0,"what":"transferring","timestamp":2000,"error":"failed Bearer secret123"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hc := NewHealthChecker(false)
+	hc.StatPathFn = func(string) error { return nil }
+	rc := NewRCClient(strings.TrimPrefix(srv.URL, "http://"), "", "")
+
+	res := hc.Check(context.Background(), MountConfig{ID: "x", DriveLetter: "X:"}, rc)
+	assert.Equal(t, StateHealthy, res.State)
+	require.Len(t, res.Transferred, 2)
+	assert.Equal(t, "docs/bad.docx", res.Transferred[0].Name)
+	assert.NotContains(t, res.Transferred[0].Error, "secret123")
+	assert.Equal(t, "docs/a.docx", res.Transferred[1].Name)
+}
+
+func TestMountRenameHideAndReorderNoRestartAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mounts.json")
+	cfg := &Config{
+		Version: 1,
+		Manager: ManagerConfig{
+			ListenAddr:     "127.0.0.1:5589",
+			RCHtpasswdPath: filepath.Join(dir, "rc.htpasswd"),
+		},
+		Mounts: []MountConfig{
+			{ID: "x", Label: "OneDrive", Remote: "onedrive:", DriveLetter: "X:", RCAddr: "127.0.0.1:5572", Enabled: true, LogFile: filepath.Join(dir, "x.log")},
+			{ID: "y", Label: "SharePoint", Remote: "sp:", DriveLetter: "Y:", RCAddr: "127.0.0.1:5573", Enabled: true, LogFile: filepath.Join(dir, "y.log")},
+			{ID: "z", Label: "Personal", Remote: "pers:", DriveLetter: "Z:", RCAddr: "127.0.0.1:5574", Enabled: true, LogFile: filepath.Join(dir, "z.log")},
+		},
+	}
+	require.NoError(t, SaveConfigAtomic(cfgPath, 0, cfg))
+	loaded, err := LoadConfig(cfgPath)
+	require.NoError(t, err)
+
+	mgr, err := NewManager(cfgPath, loaded, "rclone", filepath.Join(dir, "rclone.conf"))
+	require.NoError(t, err)
+	mgr.checker.StatPathFn = func(string) error { return nil }
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		return newFakeProc(2001), nil
+	}
+	require.NoError(t, mgr.StartMount(context.Background(), "x"))
+
+	// Rename X: updates label persistently and does not mark running mount as needing restart.
+	rt, err := mgr.RenameMount("x", "  Hồ sơ Quan trọng  ")
+	require.NoError(t, err)
+	assert.Equal(t, "Hồ sơ Quan trọng", rt.Config.Label)
+	assert.False(t, rt.NeedsRestart)
+
+	_, err = mgr.RenameMount("x", "   ")
+	assert.Error(t, err)
+
+	// Hide Y: persistently without disturbing X or requiring restart.
+	rt, err = mgr.SetMountHidden("y", true)
+	require.NoError(t, err)
+	assert.True(t, rt.Config.Hidden)
+
+	// Move Z up with skipHidden=true swaps visible Z past X over hidden Y -> [Z, Y, X].
+	runtimes, err := mgr.MoveMountOrder("z", "up", true)
+	require.NoError(t, err)
+	require.Len(t, runtimes, 3)
+	assert.Equal(t, []string{"z", "y", "x"}, []string{runtimes[0].Config.ID, runtimes[1].Config.ID, runtimes[2].Config.ID})
+	assert.False(t, runtimes[2].NeedsRestart)
+
+	// Verify changes persisted cleanly to mounts.json.
+	persisted, err := LoadConfig(cfgPath)
+	require.NoError(t, err)
+	assert.Equal(t, "z", persisted.Mounts[0].ID)
+	assert.True(t, persisted.Mounts[1].Hidden)
+	assert.Equal(t, "Hồ sơ Quan trọng", persisted.Mounts[2].Label)
+
+	// HydrateAccountsBackground must throttle rapid /api/state triggers so SSE never feedback-loops.
+	_, _, before := mgr.Snapshot()
+	for range 10 {
+		mgr.HydrateAccountsBackground()
+	}
+	time.Sleep(50 * time.Millisecond)
+	_, _, after := mgr.Snapshot()
+	assert.LessOrEqual(t, after.Seq-before.Seq, uint64(1))
 }

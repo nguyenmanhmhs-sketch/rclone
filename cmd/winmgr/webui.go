@@ -27,6 +27,7 @@ type WebUI struct {
 	onQuit      func()
 	cloudTrash  map[string]string
 	pollPeriod  time.Duration
+	bootID      string
 
 	activeSSE atomic.Int64
 	tickerMu  sync.Mutex
@@ -36,12 +37,13 @@ type WebUI struct {
 // NewWebUI constructs the local Dashboard HTTP handler.
 func NewWebUI(mgr *Manager, sec *SecurityManager, onPairing func(pairingID, code string), onQuit func()) *WebUI {
 	return &WebUI{
-		mgr:         mgr,
-		sec:         sec,
-		onPairing:   onPairing,
-		onQuit:      onQuit,
+		mgr:        mgr,
+		sec:        sec,
+		onPairing:  onPairing,
+		onQuit:     onQuit,
 		cloudTrash: make(map[string]string),
 		pollPeriod: 1500 * time.Millisecond,
+		bootID:     fmt.Sprintf("%d", time.Now().UnixNano()),
 	}
 }
 
@@ -61,9 +63,13 @@ func (wui *WebUI) Handler() http.Handler {
 		panic(err)
 	}
 	fileSrv := http.FileServer(http.FS(sub))
+	noStoreSrv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, must-revalidate")
+		fileSrv.ServeHTTP(w, r)
+	})
 
 	mux := http.NewServeMux()
-	mux.Handle("/", wui.sec.ProtectStatic(fileSrv))
+	mux.Handle("/", wui.sec.ProtectStatic(noStoreSrv))
 
 	mux.HandleFunc("/api/session/start", wui.handleSessionStart)
 	mux.HandleFunc("/api/session/claim", wui.sec.HandleSessionClaim)
@@ -115,6 +121,7 @@ func (wui *WebUI) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		"pairingId": id,
 		"code":      code,
 		"expiresAt": exp.UTC().Format(time.RFC3339),
+		"bootId":    wui.bootID,
 	})
 }
 
@@ -219,6 +226,7 @@ func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
 	freeDrives, _ := wui.mgr.AvailableDriveLetters()
 
 	writeJSON(w, http.StatusOK, map[string]any{
+		"bootId":          wui.bootID,
 		"summary":         summary,
 		"mounts":          runtimes,
 		"accounts":        accounts,
@@ -391,6 +399,64 @@ func (wui *WebUI) handleMountAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		http.NotFound(w, r)
+	case "change-letter":
+		var req struct {
+			DriveLetter string `json:"driveLetter"`
+			Force       bool   `json:"force"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "dữ liệu không hợp lệ", http.StatusBadRequest)
+			return
+		}
+		rt, err := wui.mgr.ChangeMountDriveLetter(r.Context(), mountID, req.DriveLetter, req.Force)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+	case "rename":
+		var req struct {
+			Label string `json:"label"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "dữ liệu không hợp lệ", http.StatusBadRequest)
+			return
+		}
+		rt, err := wui.mgr.RenameMount(mountID, req.Label)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+	case "visibility":
+		var req struct {
+			Hidden bool `json:"hidden"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "dữ liệu không hợp lệ", http.StatusBadRequest)
+			return
+		}
+		rt, err := wui.mgr.SetMountHidden(mountID, req.Hidden)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+	case "move":
+		var req struct {
+			Direction  string `json:"direction"`
+			SkipHidden bool   `json:"skipHidden"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "dữ liệu không hợp lệ", http.StatusBadRequest)
+			return
+		}
+		runtimes, err := wui.mgr.MoveMountOrder(mountID, req.Direction, req.SkipHidden)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"mounts": runtimes})
 	case "remove":
 		var req struct {
 			Force        bool  `json:"force"`

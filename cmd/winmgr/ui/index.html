@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>rclone-winmgr</title>
+  <title>Cloud Drive</title>
+  <meta name="application-name" content="rclone-winmgr" />
   <link rel="icon" type="image/png" href="favicon.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -13,72 +14,75 @@
       <img src="favicon.png" alt="" class="brand-icon" width="26" height="26" />
       <div class="brand-text">
         <div class="brand-row">
-          <h1>Cloud Drive</h1>
+          <h1 data-i18n="app.title">Cloud Drive</h1>
           <span id="status-dot" class="dot gray" aria-hidden="true"></span>
         </div>
-        <p id="summary-label" class="muted">Đang kết nối...</p>
+        <p id="summary-label" class="muted" data-i18n="top.connecting">Đang kết nối...</p>
       </div>
     </div>
 
     <div class="search-wrap">
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 5 1.5-1.5-5-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-      <input id="global-search" type="search" placeholder="Tìm ổ đĩa, SharePoint hoặc tệp..." />
+      <input id="global-search" type="search" data-i18n-ph="top.searchPlaceholder" placeholder="Tìm ổ đĩa, SharePoint hoặc tệp..." />
     </div>
 
     <div class="top-actions">
-      <button id="btn-refresh-all" type="button" class="icon-btn" title="Làm mới tất cả ổ đĩa & tài khoản" aria-label="Làm mới">
+      <select id="lang-select" class="lang-select" data-i18n-title="top.langTitle" title="Ngôn ngữ giao diện" aria-label="Language">
+        <option value="vi">Tiếng Việt</option>
+        <option value="en">English</option>
+      </select>
+      <button id="btn-refresh-all" type="button" class="icon-btn" data-i18n-title="top.refreshTitle" title="Làm mới tất cả ổ đĩa & tài khoản" aria-label="Refresh">
         <svg class="ico" viewBox="0 0 24 24"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.45 10.9l-1.92-.72A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
       </button>
-      <button id="btn-open-settings" type="button" class="icon-btn" title="Cài đặt nâng cao & Nhật ký" aria-label="Cài đặt">
+      <button id="btn-open-settings" type="button" class="icon-btn" data-i18n-title="top.settingsTitle" title="Cài đặt & Hỗ trợ" aria-label="Settings">
         <svg class="ico" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.48.48 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
       </button>
-      <button id="btn-theme" type="button" class="icon-btn" title="Đổi giao diện Sáng / Tối" aria-label="Sáng/Tối">
+      <button id="btn-theme" type="button" class="icon-btn" data-i18n-title="top.themeTitle" title="Đổi giao diện Sáng / Tối" aria-label="Theme">
         <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
       </button>
-      <button id="btn-avatar" type="button" class="avatar-btn" title="Tài khoản Microsoft" aria-label="Tài khoản">
+      <button id="btn-avatar" type="button" class="avatar-btn" data-i18n-title="top.avatarTitle" title="Tài khoản Microsoft" aria-label="Accounts">
         <span id="top-avatar-fallback" class="avatar-circle small">?</span>
         <img id="top-avatar-img" class="avatar-img small hidden" alt="" />
       </button>
     </div>
   </header>
 
-  <div id="account-popover" class="popover hidden" role="dialog" aria-label="Tài khoản Microsoft">
+  <div id="account-popover" class="popover hidden" role="dialog" aria-label="Accounts">
     <div class="popover-head">
-      <button id="btn-popover-close" type="button" class="icon-btn" aria-label="Đóng">✕</button>
+      <button id="btn-popover-close" type="button" class="icon-btn" aria-label="Close">✕</button>
     </div>
     <div class="popover-hero">
       <div class="avatar-wrap-lg">
         <span id="pop-avatar-fallback" class="avatar-circle large">?</span>
         <img id="pop-avatar-img" class="avatar-img large hidden" alt="" />
       </div>
-      <h3 id="pop-greeting">Chưa có tài khoản Microsoft</h3>
-      <p id="pop-email" class="muted">Thêm tài khoản để tự động thấy OneDrive &amp; SharePoint</p>
+      <h3 id="pop-greeting" data-i18n="pop.greetingEmpty">Chưa có tài khoản Microsoft</h3>
+      <p id="pop-email" class="muted" data-i18n="pop.emailEmpty">Thêm tài khoản để tự động thấy OneDrive &amp; SharePoint</p>
     </div>
     <div class="split-pills">
-      <button id="btn-popover-add-account" type="button" class="pill-action left">+ Thêm tài khoản</button>
-      <button id="btn-popover-disconnect" type="button" class="pill-action right">Ngắt kết nối</button>
+      <button id="btn-popover-add-account" type="button" class="pill-action left" data-i18n="pop.addAccount">+ Thêm tài khoản</button>
+      <button id="btn-popover-disconnect" type="button" class="pill-action right" data-i18n="pop.disconnect">Ngắt kết nối</button>
     </div>
     <div id="pop-quota-card" class="quota-card hidden">
       <div class="row-between">
-        <span id="pop-quota-text" class="quota-text">☁ Đã dùng 0%</span>
-        <button id="btn-pop-manage-web" type="button" class="link-btn">Mở trên web</button>
+        <span id="pop-quota-text" class="quota-text" data-i18n="pop.quotaZero">☁ Đã dùng 0%</span>
+        <button id="btn-pop-manage-web" type="button" class="link-btn" data-i18n="pop.manageWeb">Mở trên web</button>
       </div>
       <div class="bar-wrap"><div id="pop-quota-bar" class="bar-fill"></div></div>
     </div>
     <div id="popover-account-list" class="pop-acc-list"></div>
-    <p class="popover-foot muted">Bảo mật OAuth trực tiếp với Microsoft · Dữ liệu lưu cục bộ trên máy</p>
+    <p class="popover-foot muted" data-i18n="pop.footer">Kết nối bảo mật trực tiếp với Microsoft · Lưu cấu hình trên máy</p>
   </div>
 
   <section id="pairing-panel" class="pairing-shell">
     <div class="card pairing-card stack">
-      <h2>Xác nhận mở bảng điều khiển</h2>
-      <p class="muted">Để ngăn trang web lạ điều khiển ổ đĩa trên máy bạn, vui lòng bấm <strong>Yes</strong> trên hộp thoại System Tray có mã đối chiếu bên dưới. Ứng dụng sẽ tự động mở ngay khi bạn xác nhận.</p>
-      <div class="pair-row">
-        <code id="pair-code" class="pair-code">------</code>
-        <button id="btn-pair-start" type="button" class="btn primary">Gửi lại yêu cầu ghép phiên</button>
-        <button id="btn-pair-claim" type="button" class="btn" disabled>Hoàn tất thủ công</button>
+      <h2 id="pair-heading" data-i18n="pair.opening">Đang mở Cloud Drive...</h2>
+      <p id="pair-status" class="muted" data-i18n="pair.connecting">Vui lòng chờ giây lát trong khi kết nối với ứng dụng nền.</p>
+      <div id="pair-retry-row" class="pair-row hidden">
+        <code id="pair-code" class="pair-code hidden">------</code>
+        <button id="btn-pair-start" type="button" class="btn primary" data-i18n="pair.reconnect">Kết nối lại</button>
+        <button id="btn-pair-claim" type="button" class="btn hidden" disabled data-i18n="pair.complete">Hoàn tất</button>
       </div>
-      <p id="pair-status" class="muted">Đang gửi yêu cầu xác nhận tới System Tray...</p>
     </div>
   </section>
 
@@ -87,33 +91,33 @@
       <div class="open-drive-wrap">
         <button id="btn-open-drive-menu" type="button" class="fab-drive">
           <svg class="ico" viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
-          <span>Mở thư mục ổ</span>
+          <span data-i18n="nav.openDrive">Mở thư mục ổ</span>
         </button>
         <div id="drive-dropdown" class="drive-dropdown hidden"></div>
       </div>
 
-      <nav class="sidenav" role="tablist" aria-label="Điều hướng chính">
+      <nav class="sidenav" role="tablist" aria-label="Navigation">
         <button class="nav-item active" data-view="home" type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
-          <span>Trang chủ</span>
+          <span data-i18n="nav.home">Trang chủ</span>
         </button>
         <button class="nav-item" data-view="cloud" type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>
-          <span>Ổ đĩa &amp; SharePoint</span>
+          <span data-i18n="nav.cloud">Ổ đĩa &amp; SharePoint</span>
         </button>
         <button class="nav-item" data-view="activity" type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
-          <span>Hoạt động</span>
+          <span data-i18n="nav.activity">Hoạt động</span>
           <span id="queue-badge" class="badge hidden">0</span>
         </button>
         <button class="nav-item" data-view="trash" type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
-          <span>Thùng rác</span>
+          <span data-i18n="nav.trash">Thùng rác</span>
         </button>
       </nav>
 
       <div class="sidebar-foot">
-        <button id="btn-quit" type="button" class="btn small danger full-width">Thoát êm toàn bộ</button>
+        <button id="btn-quit" type="button" class="btn small danger full-width" data-i18n="nav.quitAll">Thoát ứng dụng</button>
       </div>
     </aside>
 
@@ -128,8 +132,8 @@
               <div class="hero-status">
                 <div id="hero-icon" class="hero-badge green">☁</div>
                 <div>
-                  <h2 id="hero-title">Đang kiểm tra ổ đĩa...</h2>
-                  <p id="hero-sub" class="muted">Sẵn sàng đồng bộ trực tiếp trên Windows</p>
+                  <h2 id="hero-title" data-i18n="home.heroChecking">Đang kiểm tra ổ đĩa...</h2>
+                  <p id="hero-sub" class="muted" data-i18n="home.heroCheckingSub">Sẵn sàng đồng bộ trực tiếp trên Windows</p>
                 </div>
               </div>
               <div id="home-mounts-list" class="drive-list"></div>
@@ -139,8 +143,8 @@
           <div class="home-right stack">
             <div id="home-notice-card" class="card notice-card">
               <div class="notice-text">
-                <h3 id="notice-title">Mọi thứ đều ổn!</h3>
-                <p id="notice-desc" class="muted">Các ổ đĩa đã sẵn sàng. Bạn có thể gắn thêm OneDrive hoặc thư viện SharePoint bất cứ lúc nào.</p>
+                <h3 id="notice-title" data-i18n="home.noticeDefaultTitle">Bạn đã cập nhật xong!</h3>
+                <p id="notice-desc" class="muted" data-i18n="home.noticeDefaultDesc">Mọi thay đổi trên X:, Y:... đều lưu tự động lên OneDrive &amp; SharePoint.</p>
                 <div id="notice-actions" class="row-gap"></div>
               </div>
               <div class="notice-art" aria-hidden="true">
@@ -152,15 +156,12 @@
               </div>
             </div>
 
-            <div class="card stack">
-              <h3 class="section-title">Thao tác nhanh</h3>
-              <div class="quick-links">
-                <button id="btn-quick-attach" type="button" class="quick-pill">＋ Gắn thêm ổ OneDrive / SharePoint</button>
-                <button id="btn-quick-add-acc" type="button" class="quick-pill">👤 Thêm tài khoản Microsoft (tự mở trình duyệt)</button>
-                <button id="btn-quick-web" type="button" class="quick-pill">🌐 Mở OneDrive / SharePoint trên web</button>
-                <button id="btn-quick-wintrash" type="button" class="quick-pill">🗑 Mở Thùng rác Windows</button>
-                <button id="btn-quick-settings" type="button" class="quick-pill">⚙ Cài đặt nâng cao &amp; Nhật ký</button>
+            <div id="home-feed-card" class="card stack">
+              <div class="row-between">
+                <h3 class="section-title" data-i18n="feed.title">Thông báo &amp; Đồng bộ gần đây</h3>
+                <button id="btn-feed-all" type="button" class="link-btn" data-i18n="feed.viewAll">Xem tất cả</button>
               </div>
+              <div id="home-feed-list" class="feed-list"></div>
             </div>
           </div>
         </div>
@@ -171,44 +172,44 @@
         <div class="card stack">
           <div class="row-between wrap">
             <div>
-              <h2>Ổ đĩa Online &amp; SharePoint</h2>
-              <p class="muted">Đăng nhập tài khoản Microsoft để xem danh sách OneDrive &amp; SharePoint bạn được phép dùng, rồi bấm Gắn làm ổ đĩa.</p>
+              <h2 data-i18n="cloud.title">Ổ đĩa trực tuyến &amp; SharePoint</h2>
+              <p class="muted" data-i18n="cloud.subtitle">Đăng nhập tài khoản Microsoft để xem danh sách OneDrive &amp; SharePoint bạn được phép dùng, rồi bấm Gắn làm ổ đĩa.</p>
             </div>
             <div class="row-gap">
               <select id="cloud-account-select" class="account-select"></select>
-              <button id="btn-cloud-add-account" type="button" class="btn primary">+ Thêm tài khoản Microsoft</button>
+              <button id="btn-cloud-add-account" type="button" class="btn primary" data-i18n="cloud.addAccountBtn">+ Thêm tài khoản Microsoft</button>
             </div>
           </div>
         </div>
 
         <div id="cloud-empty-state" class="card stack hidden">
-          <h3>Chưa có tài khoản Microsoft nào được kết nối</h3>
-          <p class="muted">Bấm nút bên dưới để tự động mở trình duyệt và chọn tài khoản Microsoft (OneDrive cá nhân, doanh nghiệp hoặc SharePoint trường/công ty).</p>
+          <h3 data-i18n="cloud.emptyTitle">Chưa có tài khoản Microsoft nào được kết nối</h3>
+          <p class="muted" data-i18n="cloud.emptyDesc">Bấm nút bên dưới để tự động mở trình duyệt và chọn tài khoản Microsoft (OneDrive cá nhân, doanh nghiệp hoặc SharePoint trường/công ty).</p>
           <div>
-            <button id="btn-empty-oauth" type="button" class="btn primary">Mở trình duyệt đăng nhập Microsoft</button>
+            <button id="btn-empty-oauth" type="button" class="btn primary" data-i18n="cloud.emptyBtn">Mở trình duyệt đăng nhập Microsoft</button>
           </div>
         </div>
 
         <div id="cloud-explorer" class="stack">
           <div class="card stack">
             <div class="row-between">
-              <h3>OneDrive của tài khoản</h3>
-              <button id="btn-cloud-reload" type="button" class="btn small">↻ Tải lại danh sách</button>
+              <h3 data-i18n="cloud.myDrivesTitle">OneDrive của tài khoản</h3>
+              <button id="btn-cloud-reload" type="button" class="btn small" data-i18n="cloud.reloadBtn">↻ Tải lại danh sách</button>
             </div>
             <div id="cloud-mydrives-list" class="stack"></div>
           </div>
 
           <div class="card stack">
             <div class="row-between wrap">
-              <h3>Thư viện SharePoint Online</h3>
+              <h3 data-i18n="cloud.spTitle">Thư viện SharePoint Online</h3>
               <div class="row-gap">
-                <input id="sp-search-input" type="search" placeholder="Tìm tên trang SharePoint..." />
-                <button id="btn-sp-search" type="button" class="btn small">Tìm</button>
+                <input id="sp-search-input" type="search" data-i18n-ph="cloud.spSearchPh" placeholder="Tìm tên trang SharePoint..." />
+                <button id="btn-sp-search" type="button" class="btn small" data-i18n="cloud.spSearchBtn">Tìm</button>
               </div>
             </div>
             <div class="row-gap">
-              <input id="sp-url-input" type="url" class="flex-1" placeholder="Hoặc dán link trang SharePoint (VD: https://tencongty.sharepoint.com/sites/duan)" />
-              <button id="btn-sp-resolve-url" type="button" class="btn small">Mở trang từ link</button>
+              <input id="sp-url-input" type="url" class="flex-1" data-i18n-ph="cloud.spUrlPh" placeholder="Hoặc dán liên kết SharePoint (VD: https://tencongty.sharepoint.com/sites/duan)" />
+              <button id="btn-sp-resolve-url" type="button" class="btn small" data-i18n="cloud.spUrlBtn">Mở trang từ liên kết</button>
             </div>
             <div id="cloud-sites-list" class="stack"></div>
           </div>
@@ -219,10 +220,10 @@
       <section id="view-activity" class="view">
         <div class="card row-between wrap">
           <div>
-            <h2>Hoạt động &amp; Xử lý lỗi đồng bộ</h2>
-            <p id="stat-queue" class="muted">Đang tải thông tin...</p>
+            <h2 data-i18n="activity.title">Hoạt động &amp; Xử lý lỗi đồng bộ</h2>
+            <p id="stat-queue" class="muted" data-i18n="activity.loading">Đang tải thông tin...</p>
           </div>
-          <button id="btn-retry-all" type="button" class="btn primary small">Thử đẩy lại mục đủ điều kiện</button>
+          <button id="btn-retry-all" type="button" class="btn primary small" data-i18n="activity.retryAll">Thử đẩy lại mục đủ điều kiện</button>
         </div>
         <div id="queue-list" class="stack"></div>
       </section>
@@ -230,10 +231,16 @@
       <!-- TRASH VIEW -->
       <section id="view-trash" class="view">
         <div class="card stack">
-          <h2>Thùng rác an toàn 2 lớp</h2>
-          <p class="muted">Mọi thao tác xóa tệp trên ổ X:, Y:... đều giữ bản sao vào <strong>Thùng rác Windows</strong> trên máy và giữ lịch sử <strong>Thùng rác đám mây</strong> (<code>hard_delete</code> luôn tắt).</p>
+          <h2 data-i18n="trash.title">Thùng rác an toàn 2 lớp</h2>
+          <p class="muted">
+            <span data-i18n="trash.desc1">Mọi tệp bạn xóa trên các ổ đĩa đều được giữ bản sao an toàn trong</span>
+            <strong data-i18n="trash.descWin">Thùng rác Windows</strong>
+            <span data-i18n="trash.descAnd">trên máy và</span>
+            <strong data-i18n="trash.descCloud">Thùng rác trực tuyến</strong>
+            <span data-i18n="trash.desc2">của Microsoft (không bao giờ tự xóa vĩnh viễn).</span>
+          </p>
           <div class="row-gap">
-            <button id="btn-open-wintrash" type="button" class="btn primary">Mở Thùng rác Windows</button>
+            <button id="btn-open-wintrash" type="button" class="btn primary" data-i18n="trash.openWinBtn">Mở Thùng rác Windows</button>
           </div>
           <div id="trash-cloud-list" class="stack"></div>
         </div>
@@ -241,27 +248,58 @@
     </main>
   </div>
 
-  <!-- ATTACH DRIVE MODAL -->
+  <!-- FALLBACK ATTACH MODAL (hidden) -->
   <div id="attach-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="attach-modal-title">
     <div class="modal-card stack">
       <div class="row-between">
-        <h3 id="attach-modal-title">Gắn thành ổ đĩa trên Windows</h3>
-        <button id="btn-attach-close" type="button" class="icon-btn" aria-label="Đóng">✕</button>
+        <h3 id="attach-modal-title">Cloud Drive</h3>
+        <button id="btn-attach-close" type="button" class="icon-btn" aria-label="Close">✕</button>
       </div>
       <p id="attach-source-desc" class="muted"></p>
-      <label>Tên hiển thị của ổ đĩa
-        <input id="attach-label" type="text" placeholder="Ví dụ: Tài liệu EMC-VA" />
-      </label>
-      <label>Chọn chữ cái ổ đĩa trên máy (chỉ hiện ổ còn trống)
-        <select id="attach-letter"></select>
-      </label>
-      <label class="check-line">
-        <input id="attach-autostart" type="checkbox" checked />
-        <span>Tự động gắn ổ này mỗi khi bật máy</span>
-      </label>
+      <input id="attach-label" type="text" />
+      <select id="attach-letter"></select>
+      <input id="attach-autostart" type="checkbox" checked />
       <div class="row-end row-gap">
-        <button id="btn-attach-cancel" type="button" class="btn">Hủy</button>
-        <button id="btn-attach-confirm" type="button" class="btn primary">Gắn ổ đĩa ngay</button>
+        <button id="btn-attach-cancel" type="button" class="btn" data-i18n="letterModal.cancel">Hủy</button>
+        <button id="btn-attach-confirm" type="button" class="btn primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CHANGE DRIVE LETTER MODAL -->
+  <div id="letter-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="letter-modal-title">
+    <div class="modal-card stack">
+      <div class="row-between">
+        <h3 id="letter-modal-title" data-i18n="letterModal.title">Gán chữ cái cố định cho ổ đĩa</h3>
+        <button id="btn-letter-close" type="button" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <p id="letter-modal-desc" class="muted"></p>
+      <label><span data-i18n="letterModal.selectLabel">Chọn chữ cái trong bảng (D: đến Z:)</span>
+        <select id="letter-select"></select>
+      </label>
+      <p class="muted" data-i18n="letterModal.hint">Chữ cái này sẽ được lưu cố định vĩnh viễn qua mọi lần bật/tắt máy cho đến khi bạn đổi lại.</p>
+      <div class="row-end row-gap">
+        <button id="btn-letter-cancel" type="button" class="btn" data-i18n="letterModal.cancel">Hủy</button>
+        <button id="btn-letter-confirm" type="button" class="btn primary" data-i18n="letterModal.apply">Áp dụng ngay</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RENAME DRIVE MODAL -->
+  <div id="rename-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
+    <div class="modal-card stack">
+      <div class="row-between">
+        <h3 id="rename-modal-title" data-i18n="renameModal.title">Đổi tên hiển thị ổ đĩa</h3>
+        <button id="btn-rename-close" type="button" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <p id="rename-modal-desc" class="muted"></p>
+      <label><span data-i18n="renameModal.inputLabel">Tên hiển thị mới</span>
+        <input id="rename-input" type="text" maxlength="80" data-i18n-ph="renameModal.placeholder" placeholder="Ví dụ: Tài liệu Công ty" />
+      </label>
+      <p class="muted" data-i18n="renameModal.hint">Tên này chỉ thay đổi nhãn hiển thị trong Cloud Drive, không làm gián đoạn đồng bộ hoặc đổi dữ liệu gốc.</p>
+      <div class="row-end row-gap">
+        <button id="btn-rename-cancel" type="button" class="btn" data-i18n="letterModal.cancel">Hủy</button>
+        <button id="btn-rename-confirm" type="button" class="btn primary" data-i18n="renameModal.save">Lưu tên mới</button>
       </div>
     </div>
   </div>
@@ -270,87 +308,85 @@
   <div id="folder-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
     <div class="modal-card stack">
       <div class="row-between">
-        <h3 id="folder-modal-title">Chọn thư mục con để gắn</h3>
-        <button id="btn-folder-close" type="button" class="icon-btn" aria-label="Đóng">✕</button>
+        <h3 id="folder-modal-title" data-i18n="folderModal.title">Chọn thư mục con để gắn</h3>
+        <button id="btn-folder-close" type="button" class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div id="folder-breadcrumb" class="row-gap"></div>
       <div id="folder-list" class="folder-list stack"></div>
       <div class="row-between wrap">
-        <button id="btn-folder-mount-cur" type="button" class="btn primary">Gắn thư mục đang mở</button>
-        <button id="btn-folder-cancel" type="button" class="btn">Đóng</button>
+        <button id="btn-folder-mount-cur" type="button" class="btn primary" data-i18n="folderModal.mountCurrent">Gắn thư mục đang mở</button>
+        <button id="btn-folder-cancel" type="button" class="btn" data-i18n="folderModal.close">Đóng</button>
       </div>
     </div>
   </div>
 
-  <!-- ADVANCED SETTINGS MODAL -->
+  <!-- SETTINGS & SUPPORT MODAL -->
   <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
     <div class="modal-card modal-wide stack">
       <div class="row-between">
-        <h3 id="settings-modal-title">Cài đặt nâng cao &amp; Nhật ký</h3>
-        <button id="btn-settings-close" type="button" class="icon-btn" aria-label="Đóng">✕</button>
+        <h3 id="settings-modal-title" data-i18n="settings.title">Cài đặt &amp; Hỗ trợ</h3>
+        <button id="btn-settings-close" type="button" class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="subtabs">
-        <button class="subtab active" data-subtab="mountcfg" type="button">Cấu hình từng ổ</button>
-        <button class="subtab" data-subtab="pkce" type="button">OAuth nâng cao (Custom Client)</button>
-        <button class="subtab" data-subtab="logs" type="button">Nhật ký &amp; Chẩn đoán</button>
+        <button class="subtab active" data-subtab="mountcfg" type="button" data-i18n="settings.tabMount">Tùy chọn ổ đĩa</button>
+        <button class="subtab" data-subtab="logs" type="button" data-i18n="settings.tabSupport">Hỗ trợ &amp; Báo lỗi</button>
       </div>
 
       <div id="subtab-mountcfg" class="subpanel active stack">
-        <div class="row-between">
-          <label class="inline-label">Chọn ổ đĩa <select id="cfg-mount"></select></label>
-          <span id="cfg-version" class="muted">v0</span>
-        </div>
-        <div class="grid-2">
-          <label>Cache Max Size <input id="cfg-cache-size" type="text" /></label>
-          <label>Cache Max Age <input id="cfg-cache-age" type="text" /></label>
-          <label>WriteBack <input id="cfg-write-back" type="text" /></label>
-          <label>Max Tries <input id="cfg-max-tries" type="number" min="0" /></label>
-          <label>TPS Limit <input id="cfg-tps" type="number" min="0" /></label>
-          <label>TPS Burst <input id="cfg-tps-burst" type="number" min="0" /></label>
-        </div>
-        <label class="check-line"><input id="cfg-enabled" type="checkbox" /> <span>Tự khởi động khi mở app</span></label>
-        <label class="check-line"><input id="cfg-recycle" type="checkbox" /> <span>Bật <code>--vfs-recycle-bin</code></span></label>
-        <label class="check-line"><input id="cfg-bom" type="checkbox" /> <span>Bật <code>--log-file-utf8-bom</code> cho file log mới</span></label>
-        <div class="row-gap">
-          <button id="btn-cfg-dryrun" type="button" class="btn">Xem trước cờ lệnh</button>
-          <button id="btn-cfg-save" type="button" class="btn primary">Lưu cấu hình</button>
-          <button id="btn-bench-refresh" type="button" class="btn">Đo thử refresh</button>
-        </div>
-        <pre id="cfg-preview" class="codebox muted"></pre>
-      </div>
-
-      <div id="subtab-pkce" class="subpanel stack">
-        <p class="muted">Dùng khi IT công ty yêu cầu Client ID riêng (PKCE S256 trên cổng 53682).</p>
-        <label>Ổ đĩa / Remote đích
-          <select id="oauth-mount"></select>
+        <label><span data-i18n="settings.langLabel">Ngôn ngữ giao diện / Language</span>
+          <select id="cfg-lang">
+            <option value="vi">Tiếng Việt</option>
+            <option value="en">English</option>
+          </select>
         </label>
-        <label>Client ID công khai (tùy chọn)
-          <input id="oauth-client-id" type="text" placeholder="Để trống nếu dùng mặc định" />
+        <label><span data-i18n="settings.mountSelect">Chọn ổ đĩa muốn chỉnh</span>
+          <select id="cfg-mount"></select>
         </label>
-        <label class="check-line">
-          <input id="oauth-minimal" type="checkbox" />
-          <span>Dùng phạm vi tối thiểu (<code>Files.Read Files.ReadWrite offline_access</code>)</span>
+        <label><span data-i18n="settings.labelInput">Tên hiển thị của ổ đĩa</span>
+          <input id="cfg-label" type="text" data-i18n-ph="settings.labelPh" placeholder="Ví dụ: OneDrive Doanh nghiệp" />
         </label>
-        <div class="row-gap">
-          <button id="btn-pkce-start" type="button" class="btn primary">Tạo link PKCE &amp; mở trình duyệt</button>
+        <label><span data-i18n="settings.letterLabel">Chữ cái ổ đĩa cố định trên máy (giữ vĩnh viễn tới khi đổi)</span>
+          <select id="cfg-drive-letter"></select>
+        </label>
+        <label><span data-i18n="settings.cacheLabel">Dung lượng bộ nhớ đệm tối đa trên máy</span>
+          <select id="cfg-cache-size">
+            <option value="5G" data-i18n="settings.cache5">Nhỏ gọn (5 GB)</option>
+            <option value="10G" data-i18n="settings.cache10">Vừa (10 GB)</option>
+            <option value="20G" data-i18n="settings.cache20">Tiêu chuẩn (20 GB — Khuyên dùng)</option>
+            <option value="50G" data-i18n="settings.cache50">Lớn (50 GB)</option>
+            <option value="100G" data-i18n="settings.cache100">Rất lớn (100 GB)</option>
+          </select>
+        </label>
+        <label class="check-line"><input id="cfg-enabled" type="checkbox" /> <span data-i18n="settings.autoStart">Tự động gắn ổ đĩa này mỗi khi bật máy</span></label>
+        <label class="check-line"><input id="cfg-recycle" type="checkbox" /> <span data-i18n="settings.recycleBin">Giữ bản sao an toàn vào Thùng rác Windows khi xóa tệp</span></label>
+        <div class="row-gap wrap">
+          <button id="btn-cfg-save" type="button" class="btn primary" data-i18n="settings.saveBtn">Lưu thay đổi</button>
+          <button id="btn-bench-refresh" type="button" class="btn" data-i18n="settings.refreshFilesBtn">Làm mới danh sách tệp của ổ</button>
         </div>
-        <div id="pkce-result" class="muted"></div>
       </div>
 
       <div id="subtab-logs" class="subpanel stack">
-        <div class="row-gap">
-          <select id="log-mount"></select>
-          <select id="log-level">
-            <option value="">Tất cả mức</option>
-            <option value="ERROR">ERROR</option>
-            <option value="WARNING">WARNING</option>
-            <option value="NOTICE">NOTICE</option>
-          </select>
-          <input id="log-query" type="search" class="flex-1" placeholder="Tìm tiếng Việt hoặc tên tệp..." />
-          <button id="btn-log-load" type="button" class="btn">Tải log</button>
-          <button id="btn-log-zip" type="button" class="btn primary">Xuất ZIP đã lọc</button>
+        <p class="muted" data-i18n="settings.supportDesc">Nếu ổ đĩa đồng bộ chậm hoặc gặp sự cố, bạn có thể tải tệp chẩn đoán để gửi kỹ thuật viên kiểm tra (hoàn toàn không chứa mật khẩu hay nội dung tệp của bạn).</p>
+        <div class="row-gap wrap">
+          <button id="btn-log-zip" type="button" class="btn primary" data-i18n="settings.exportZip">Tải gói hỗ trợ (.zip)</button>
         </div>
-        <pre id="log-lines" class="codebox logbox"></pre>
+        <details class="details-box">
+          <summary data-i18n="settings.logsSummary">Xem nhật ký hoạt động gần đây</summary>
+          <div class="stack" style="margin-top:10px">
+            <div class="row-gap wrap">
+              <select id="log-mount"></select>
+              <select id="log-level">
+                <option value="" data-i18n="settings.logAll">Tất cả mục</option>
+                <option value="ERROR" data-i18n="settings.logErr">Chỉ lỗi</option>
+                <option value="WARNING" data-i18n="settings.logWarn">Cảnh báo</option>
+                <option value="NOTICE" data-i18n="settings.logNotice">Thông báo</option>
+              </select>
+              <input id="log-query" type="search" class="flex-1" data-i18n-ph="settings.logSearchPh" placeholder="Tìm theo tên tệp hoặc từ khóa..." />
+              <button id="btn-log-load" type="button" class="btn small" data-i18n="settings.logLoad">Xem nhật ký</button>
+            </div>
+            <pre id="log-lines" class="codebox logbox"></pre>
+          </div>
+        </details>
       </div>
     </div>
   </div>

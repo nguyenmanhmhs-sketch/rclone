@@ -64,11 +64,22 @@ type QueueItem struct {
 
 // CoreStatsResponse represents core/stats output.
 type CoreStatsResponse struct {
-	Speed       float64 `json:"speed"`
-	Bytes       int64   `json:"bytes"`
-	TotalBytes  int64   `json:"totalBytes"`
-	Errors      int     `json:"errors"`
-	Transferring []any  `json:"transferring"`
+	Speed        float64 `json:"speed"`
+	Bytes        int64   `json:"bytes"`
+	TotalBytes   int64   `json:"totalBytes"`
+	Errors       int     `json:"errors"`
+	Transferring []any   `json:"transferring"`
+}
+
+// TransferredItem represents one completed or failed file transfer from core/transferred.
+type TransferredItem struct {
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	Bytes     int64  `json:"bytes"`
+	Checked   bool   `json:"checked,omitempty"`
+	What      string `json:"what,omitempty"`
+	Timestamp int64  `json:"timestamp"`
+	Error     string `json:"error,omitempty"`
 }
 
 func (c *RCClient) call(ctx context.Context, path string, in any, out any) error {
@@ -160,6 +171,17 @@ func (c *RCClient) CoreStats(ctx context.Context) (*CoreStatsResponse, error) {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// CoreTransferred queries the recent completed and failed file transfers from core/transferred.
+func (c *RCClient) CoreTransferred(ctx context.Context) ([]TransferredItem, error) {
+	var out struct {
+		Transferred []TransferredItem `json:"transferred"`
+	}
+	if err := c.call(ctx, "core/transferred", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Transferred, nil
 }
 
 // CoreQuit asks the rclone process to exit cleanly.

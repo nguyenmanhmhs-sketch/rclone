@@ -393,13 +393,13 @@ func (th *TrayHost) showContextMenu(hwnd windows.Handle) {
 		if rt.State == StateStopped {
 			appendItem(uintptr(cmdToggleBase+i), fmt.Sprintf("Bật ổ %s (%s)", rt.Config.DriveLetter, rt.Config.Label), mfString)
 		} else {
-			appendItem(uintptr(cmdToggleBase+i), fmt.Sprintf("Dừng êm ổ %s (%s)", rt.Config.DriveLetter, rt.State), mfString)
-			appendItem(uintptr(cmdRefreshBase+i), fmt.Sprintf("Làm mới Cache %s", rt.Config.DriveLetter), mfString)
+			appendItem(uintptr(cmdToggleBase+i), fmt.Sprintf("Tạm tháo ổ %s (%s)", rt.Config.DriveLetter, trayStateLabel(rt.State)), mfString)
+			appendItem(uintptr(cmdRefreshBase+i), fmt.Sprintf("Làm mới ổ %s", rt.Config.DriveLetter), mfString)
 		}
 	}
 	_, _, _ = procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	appendItem(cmdOpenRecycle, "Mở Thùng rác Windows", mfString)
-	appendItem(cmdGracefulQuit, "Thoát êm toàn bộ", mfString)
+	appendItem(cmdGracefulQuit, "Thoát ứng dụng", mfString)
 
 	var pt point
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -463,7 +463,7 @@ func (th *TrayHost) applyNotifyIcon(action uint32, allowBalloon bool) {
 		uCallbackMessage: wmTrayCallback,
 		hIcon:            hIcon,
 	}
-	copyUTF16(nid.szTip[:], fmt.Sprintf("rclone-winmgr: %s", summary.Label))
+	copyUTF16(nid.szTip[:], fmt.Sprintf("Cloud Drive: %s", summary.Label))
 
 	if allowBalloon && (summary.Color == "red" || summary.Color == "yellow") {
 		msgKey := summary.Color + "|" + summary.Reason
@@ -480,7 +480,7 @@ func (th *TrayHost) applyNotifyIcon(action uint32, allowBalloon bool) {
 			} else {
 				nid.dwInfoFlags = niifWarning
 			}
-			copyUTF16(nid.szInfoTitle[:], "rclone-winmgr")
+			copyUTF16(nid.szInfoTitle[:], "Cloud Drive")
 			copyUTF16(nid.szInfo[:], summary.Reason)
 		}
 	}
@@ -502,6 +502,29 @@ func (th *TrayHost) hasBusyTransfers() bool {
 		}
 	}
 	return false
+}
+
+func trayStateLabel(st HealthState) string {
+	switch st {
+	case StateHealthy:
+		return "Đang hoạt động"
+	case StateStarting:
+		return "Đang khởi động"
+	case StateStopping:
+		return "Đang tạm tháo"
+	case StateStopped:
+		return "Đã tạm tháo"
+	case StateNeedsAuth:
+		return "Cần đăng nhập lại"
+	case StateDegraded:
+		return "Kết nối chậm"
+	case StateBackoff:
+		return "Đang thử lại"
+	case StateFailed:
+		return "Lỗi kết nối"
+	default:
+		return "Đang kiểm tra"
+	}
 }
 
 func copyUTF16(dst []uint16, s string) {

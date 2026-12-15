@@ -44,6 +44,7 @@ var (
 		"cn":     "https://login.chinacloudapi.cn/common/oauth2/v2.0",
 	}
 	sharePointSitePathRe = regexp.MustCompile(`^/(sites|teams)/([^/]+)`)
+	guidDriveNameRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
 
 func defaultOneDriveClientSecret() string {
@@ -265,10 +266,34 @@ func (gc *GraphClient) doJSON(ctx context.Context, ts oauth2.TokenSource, region
 	return nil
 }
 
-// GetMe fetches the signed-in Microsoft account profile.
+// GetMe fetches the signed-in Microsoft account profile, falling back to /me/drive owner metadata
+// when the token only grants Files.* scopes (such as OneDrive Personal MSA accounts without User.Read).
 func (gc *GraphClient) GetMe(ctx context.Context, ts oauth2.TokenSource, region string) (GraphUser, error) {
 	var u GraphUser
 	err := gc.doJSON(ctx, ts, region, http.MethodGet, "/me?$select=id,displayName,mail,userPrincipalName", &u)
+	if err == nil {
+		return u, nil
+	}
+	var drive rawGraphDrive
+	if dErr := gc.doJSON(ctx, ts, region, http.MethodGet, "/me/drive", &drive); dErr == nil && (drive.ID != "" || drive.Owner != nil) {
+		var out GraphUser
+		if drive.Owner != nil && drive.Owner.User != nil {
+			out.ID = strings.TrimSpace(drive.Owner.User.ID)
+			out.DisplayName = strings.TrimSpace(drive.Owner.User.DisplayName)
+			out.Mail = strings.TrimSpace(drive.Owner.User.Email)
+		}
+		if out.ID == "" && drive.ID != "" {
+			out.ID = "drive:" + drive.ID
+		}
+		if out.DisplayName == "" {
+			if strings.EqualFold(drive.DriveType, "personal") {
+				out.DisplayName = "OneDrive Cá nhân"
+			} else {
+				out.DisplayName = "OneDrive"
+			}
+		}
+		return out, nil
+	}
 	return u, err
 }
 
@@ -310,12 +335,44 @@ type rawGraphDrive struct {
 	Name      string `json:"name"`
 	DriveType string `json:"driveType"`
 	WebURL    string `json:"webUrl"`
-	Quota     *struct {
+	Owner     *struct {
+		User *struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"displayName"`
+			Email       string `json:"email"`
+		} `json:"user"`
+	} `json:"owner"`
+	Quota *struct {
 		Used      int64  `json:"used"`
 		Total     int64  `json:"total"`
 		Remaining int64  `json:"remaining"`
 		State     string `json:"state"`
 	} `json:"quota"`
+}
+
+func graphPathSegment(id string) string {
+	return strings.ReplaceAll(url.PathEscape(strings.TrimSpace(id)), "%2C", ",")
+}
+
+func isHiddenSystemDrive(d rawGraphDrive) bool {
+	name := strings.ToLower(strings.TrimSpace(d.Name))
+	switch name {
+	case "personalcachelibrary",
+		"odcmetadataarchive",
+		"preservation hold library",
+		"formservertemplates",
+		"site assets",
+		"siteassets",
+		"style library":
+		return true
+	}
+	if guidDriveNameRe.MatchString(name) {
+		return true
+	}
+	lowURL := strings.ToLower(d.WebURL)
+	return strings.Contains(lowURL, "/personalcachelibrary") ||
+		strings.Contains(lowURL, "/preservationholdlibrary") ||
+		strings.Contains(lowURL, "/odcmetadataarchive")
 }
 
 func convertRawDrive(d rawGraphDrive, siteID, siteName string) CloudDriveItem {
@@ -329,6 +386,14 @@ func convertRawDrive(d rawGraphDrive, siteID, siteName string) CloudDriveItem {
 	}
 	if item.Name == "" {
 		item.Name = "OneDrive"
+	}
+	if strings.EqualFold(item.Name, "OneDrive") {
+		switch strings.ToLower(item.DriveType) {
+		case "personal":
+			item.Name = "OneDrive Cá nhân"
+		case "business":
+			item.Name = "OneDrive Doanh nghiệp"
+		}
 	}
 	if d.Quota != nil && (d.Quota.Total > 0 || d.Quota.Used > 0) {
 		pct := 0
@@ -353,6 +418,9 @@ func convertRawDrive(d rawGraphDrive, siteID, siteName string) CloudDriveItem {
 
 // GetMyDrives returns the signed-in user's OneDrive drives (matching /me/drives + /me/drive fallback).
 func (gc *GraphClient) GetMyDrives(ctx context.Context, ts oauth2.TokenSource, region string) ([]CloudDriveItem, error) {
+	var primary rawGraphDrive
+	primaryErr := gc.doJSON(ctx, ts, region, http.MethodGet, "/me/drive", &primary)
+
 	var listResp struct {
 		Value []rawGraphDrive `json:"value"`
 	}
@@ -360,18 +428,16 @@ func (gc *GraphClient) GetMyDrives(ctx context.Context, ts oauth2.TokenSource, r
 
 	seen := make(map[string]bool)
 	out := make([]CloudDriveItem, 0, len(listResp.Value)+1)
+	if primaryErr == nil && primary.ID != "" {
+		seen[primary.ID] = true
+		out = append(out, convertRawDrive(primary, "", ""))
+	}
 	for _, d := range listResp.Value {
-		if d.ID == "" || seen[d.ID] {
+		if d.ID == "" || seen[d.ID] || isHiddenSystemDrive(d) {
 			continue
 		}
 		seen[d.ID] = true
 		out = append(out, convertRawDrive(d, "", ""))
-	}
-
-	var primary rawGraphDrive
-	primaryErr := gc.doJSON(ctx, ts, region, http.MethodGet, "/me/drive", &primary)
-	if primaryErr == nil && primary.ID != "" && !seen[primary.ID] {
-		out = append([]CloudDriveItem{convertRawDrive(primary, "", "")}, out...)
 	}
 	if len(out) == 0 && drivesErr != nil {
 		return nil, drivesErr
@@ -509,17 +575,31 @@ func (gc *GraphClient) ListSiteDrives(ctx context.Context, ts oauth2.TokenSource
 	var resp struct {
 		Value []rawGraphDrive `json:"value"`
 	}
-	if err := gc.doJSON(ctx, ts, region, http.MethodGet, "/sites/"+url.PathEscape(siteID)+"/drives", &resp); err != nil {
+	if err := gc.doJSON(ctx, ts, region, http.MethodGet, "/sites/"+graphPathSegment(siteID)+"/drives", &resp); err != nil {
 		return nil, err
 	}
 	out := make([]CloudDriveItem, 0, len(resp.Value))
 	for _, d := range resp.Value {
-		if d.ID == "" {
+		if d.ID == "" || isHiddenSystemDrive(d) {
 			continue
 		}
 		out = append(out, convertRawDrive(d, siteID, siteName))
 	}
 	return out, nil
+}
+
+// GetDriveQuota fetches storage quota for one drive ID (or /me/drive when driveID is empty).
+func (gc *GraphClient) GetDriveQuota(ctx context.Context, ts oauth2.TokenSource, region, driveID string) (*DriveQuota, error) {
+	endpoint := "/me/drive?$select=id,name,driveType,quota"
+	if strings.TrimSpace(driveID) != "" {
+		endpoint = "/drives/" + graphPathSegment(driveID) + "?$select=id,name,driveType,quota"
+	}
+	var raw rawGraphDrive
+	if err := gc.doJSON(ctx, ts, region, http.MethodGet, endpoint, &raw); err != nil {
+		return nil, err
+	}
+	item := convertRawDrive(raw, "", "")
+	return item.Quota, nil
 }
 
 // ListDriveFolders returns immediate child folders for optional subfolder mounting.

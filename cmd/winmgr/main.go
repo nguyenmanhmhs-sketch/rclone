@@ -17,9 +17,10 @@ import (
 func main() {
 	var (
 		configPath     = flag.String("config", defaultConfigPath(), "path to mounts.json")
-		rclonePath     = flag.String("rclone", "rclone", "path to rclone executable")
+		rclonePath     = flag.String("rclone", defaultRclonePath(), "path to rclone executable")
 		rcloneConfPath = flag.String("rclone-config", "", "path to rclone.conf")
 		noTray         = flag.Bool("no-tray", false, "run without Windows system tray UI")
+		openUI         = flag.Bool("open-ui", false, "open dashboard window after startup")
 		action         = flag.String("action", "", "optional one-shot shell action: share or trash")
 		targetPath     = flag.String("path", "", "target path for shell action")
 		linkType       = flag.String("type", "view", "share link type: view or edit")
@@ -61,7 +62,7 @@ func main() {
 	}
 	defer func() { _ = mutexHandle }()
 
-	cfg, err := LoadConfig(*configPath)
+	cfg, createdFirstConfig, err := EnsureDefaultConfig(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config %q: %v\n", *configPath, err)
 		os.Exit(1)
@@ -101,10 +102,8 @@ func main() {
 		cancelApp()
 	}
 
-	wui := NewWebUI(mgr, sec, func(pairingID, code string) {
-		if tray != nil {
-			tray.RequestPairingApproval(pairingID, code)
-		}
+	wui := NewWebUI(mgr, sec, func(pairingID, _ string) {
+		_ = sec.ApprovePairing(pairingID)
 	}, quitApp)
 
 	if !*noTray {
@@ -133,6 +132,13 @@ func main() {
 		}
 	}
 	mgr.HydrateAccountsBackground()
+
+	if *openUI || createdFirstConfig {
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			_ = LaunchDashboardWindow(cfg.Manager.ListenAddr)
+		}()
+	}
 
 	// Background 5-minute health loop when SSE dashboard clients are closed.
 	go func() {
@@ -174,6 +180,23 @@ func main() {
 	httpCloseCtx, cancelHTTP := context.WithTimeout(context.Background(), 3*time.Second)
 	_ = httpSrv.Shutdown(httpCloseCtx)
 	cancelHTTP()
+}
+
+func defaultRclonePath() string {
+	exe, err := os.Executable()
+	if err == nil {
+		candidate := filepath.Join(filepath.Dir(exe), "rclone.exe")
+		if st, stErr := os.Stat(candidate); stErr == nil && !st.IsDir() {
+			return candidate
+		}
+	}
+	if appData := os.Getenv("LocalAppData"); appData != "" {
+		candidate := filepath.Join(appData, "rclone-winmgr", "rclone.exe")
+		if st, stErr := os.Stat(candidate); stErr == nil && !st.IsDir() {
+			return candidate
+		}
+	}
+	return "rclone"
 }
 
 func defaultConfigPath() string {

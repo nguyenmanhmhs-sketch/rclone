@@ -21,9 +21,9 @@ func TestGraphClientDiscoverAndURLResolve(t *testing.T) {
 		case r.URL.Path == "/me":
 			_, _ = w.Write([]byte(`{"id":"user-123","displayName":"Manh Nguyen","userPrincipalName":"manh@contoso.com"}`))
 		case r.URL.Path == "/me/drives":
-			_, _ = w.Write([]byte(`{"value":[{"id":"drv-personal","name":"OneDrive","driveType":"personal","webUrl":"https://onedrive.live.com","quota":{"used":512,"total":1024,"remaining":512,"state":"normal"}}]}`))
+			_, _ = w.Write([]byte(`{"value":[{"id":"drv-personal","name":"OneDrive","driveType":"business","webUrl":"https://contoso-my.sharepoint.com/personal/manh/Documents","quota":{"used":512,"total":1024,"remaining":512,"state":"normal"}},{"id":"drv-cache","name":"PersonalCacheLibrary","driveType":"documentLibrary","webUrl":"https://contoso-my.sharepoint.com/personal/manh/PersonalCacheLibrary"},{"id":"drv-guid","name":"C022FB8E-9907-45F9-BF47-A403283F090E","driveType":"personal"},{"id":"drv-meta","name":"ODCMetadataArchive","driveType":"personal"}]}`))
 		case r.URL.Path == "/me/drive":
-			_, _ = w.Write([]byte(`{"id":"drv-personal","name":"OneDrive","driveType":"personal"}`))
+			_, _ = w.Write([]byte(`{"id":"drv-personal","name":"OneDrive","driveType":"business","quota":{"used":512,"total":1024,"remaining":512,"state":"normal"}}`))
 		case r.URL.Path == "/me/followedSites":
 			_, _ = w.Write([]byte(`{"value":[{"id":"site-1","name":"TeamA","displayName":"Team A Portal","webUrl":"https://contoso.sharepoint.com/sites/TeamA"}]}`))
 		case r.URL.Path == "/sites" && r.URL.Query().Get("search") == "*":
@@ -31,7 +31,9 @@ func TestGraphClientDiscoverAndURLResolve(t *testing.T) {
 		case r.URL.Path == "/sites/contoso.sharepoint.com:/sites/PrivateProj":
 			_, _ = w.Write([]byte(`{"id":"site-priv","name":"PrivateProj","displayName":"Private Project","webUrl":"https://contoso.sharepoint.com/sites/PrivateProj"}`))
 		case r.URL.Path == "/sites/site-priv/drives":
-			_, _ = w.Write([]byte(`{"value":[{"id":"drv-sp-1","name":"Documents","driveType":"documentLibrary","webUrl":"https://contoso.sharepoint.com/sites/PrivateProj/Shared%20Documents"}]}`))
+			_, _ = w.Write([]byte(`{"value":[{"id":"drv-sp-1","name":"Documents","driveType":"documentLibrary","webUrl":"https://contoso.sharepoint.com/sites/PrivateProj/Shared%20Documents"},{"id":"drv-hold","name":"Preservation Hold Library","driveType":"documentLibrary","webUrl":"https://contoso.sharepoint.com/sites/PrivateProj/PreservationHoldLibrary"}]}`))
+		case r.URL.Path == "/drives/drv-sp-1":
+			_, _ = w.Write([]byte(`{"id":"drv-sp-1","name":"Documents","driveType":"documentLibrary","quota":{"used":256,"total":1024}}`))
 		case r.URL.Path == "/drives/drv-sp-1/root/children":
 			_, _ = w.Write([]byte(`{"value":[{"id":"fld-1","name":"2026 Plans","folder":{"childCount":4}},{"id":"file-1","name":"readme.txt"}]}`))
 		default:
@@ -67,6 +69,12 @@ func TestGraphClientDiscoverAndURLResolve(t *testing.T) {
 	assert.Equal(t, "site-priv", privSite.ID)
 	require.Len(t, privDrives, 1)
 	assert.Equal(t, "documentLibrary", privDrives[0].DriveType)
+
+	q, err := gc.GetDriveQuota(ctx, ts, "", "drv-sp-1")
+	require.NoError(t, err)
+	require.NotNil(t, q)
+	assert.Equal(t, int64(256), q.Used)
+	assert.Equal(t, 25, q.Percent)
 
 	folders, err := gc.ListDriveFolders(ctx, ts, "", "drv-sp-1", "")
 	require.NoError(t, err)

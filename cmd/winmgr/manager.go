@@ -68,8 +68,10 @@ type MountRuntime struct {
 	VFSStats      *VFSStatsResponse  `json:"vfsStats,omitempty"`
 	CoreStats     *CoreStatsResponse `json:"coreStats,omitempty"`
 	Queue         []QueueItem        `json:"queue,omitempty"`
+	RecentSynced  []TransferredItem  `json:"recentSynced,omitempty"`
 	PausedCount   int                `json:"pausedCount"`
 	NeedsRestart  bool               `json:"needsRestart,omitempty"`
+	Quota         *DriveQuota        `json:"quota,omitempty"`
 
 	proc   MountProcess
 	rc     *RCClient
@@ -91,6 +93,7 @@ type AggregateSummary struct {
 // Manager coordinates mount lifecycles, health monitoring, queue actions, and config updates.
 type Manager struct {
 	mu             sync.RWMutex
+	cfgMu          sync.Mutex
 	configPath     string
 	rclonePath     string
 	rcloneConfPath string
@@ -109,6 +112,7 @@ type Manager struct {
 	rcUser         string
 	rcPass         string
 	syncingAcc     atomic.Bool
+	lastHydrateNs  atomic.Int64
 
 	freeDrivesFn   func([]string) ([]string, error)
 	rcFactory      func(cfg MountConfig, mgr ManagerConfig) *RCClient
@@ -509,46 +513,97 @@ func (m *Manager) PollOnce(ctx context.Context) {
 	ids := append([]string(nil), m.order...)
 	m.mu.RUnlock()
 
+	var wg sync.WaitGroup
 	for _, id := range ids {
-		m.mu.RLock()
-		rt := m.mounts[id]
-		state := rt.State
-		cfg := rt.Config
-		rc := rt.rc
-		backoffUntil := rt.BackoffUntil
-		m.mu.RUnlock()
-
-		if state == StateBackoff && !backoffUntil.IsZero() && !m.nowFn().Before(backoffUntil) {
-			_ = m.StartMount(ctx, id)
-			continue
-		}
-		if state == StateStopped || state == StateStopping || state == StateBackoff || state == StateFailed {
-			continue
-		}
-
-		res := m.checker.Check(ctx, cfg, rc)
-
-		m.mu.Lock()
-		cur := m.mounts[id]
-		if cur.State != StateStopping && cur.State != StateStopped {
-			cur.State = res.State
-			cur.Reason = res.Reason
-			cur.CheckScope = res.CheckScope
-			cur.LatencyMS = res.LatencyMS
-			cur.VFSStats = res.VFSStats
-			cur.CoreStats = res.CoreStats
-			cur.Queue = res.Queue
-			cur.PausedCount = res.PausedCount
-			cur.Stale = !res.RCReachable
-			cur.LastUpdated = res.CheckedAt
-			if res.State == StateHealthy {
-				cur.BackoffStep = 0
-				cur.BackoffUntil = time.Time{}
+		id := id
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.mu.RLock()
+			rt := m.mounts[id]
+			if rt == nil {
+				m.mu.RUnlock()
+				return
 			}
-			m.notifyLocked()
-		}
-		m.mu.Unlock()
+			state := rt.State
+			cfg := rt.Config
+			rc := rt.rc
+			backoffUntil := rt.BackoffUntil
+			m.mu.RUnlock()
+
+			if state == StateBackoff && !backoffUntil.IsZero() && !m.nowFn().Before(backoffUntil) {
+				_ = m.StartMount(ctx, id)
+				return
+			}
+			if state == StateStopped || state == StateStopping || state == StateBackoff || state == StateFailed {
+				return
+			}
+
+			res := m.checker.Check(ctx, cfg, rc)
+
+			m.mu.Lock()
+			cur := m.mounts[id]
+			if cur != nil && cur.State != StateStopping && cur.State != StateStopped {
+				prevState := cur.State
+				prevReason := cur.Reason
+				prevStale := cur.Stale
+				prevPaused := cur.PausedCount
+				prevQueueLen := len(cur.Queue)
+				prevRecentLen := len(cur.RecentSynced)
+				var prevRecentTop int64
+				if prevRecentLen > 0 {
+					prevRecentTop = cur.RecentSynced[0].Timestamp
+				}
+				var prevBytes int64
+				var prevInProg, prevQueued int
+				if cur.VFSStats != nil && cur.VFSStats.DiskCache != nil {
+					prevBytes = cur.VFSStats.DiskCache.BytesUsed
+					prevInProg = cur.VFSStats.DiskCache.UploadsInProgress
+					prevQueued = cur.VFSStats.DiskCache.UploadsQueued
+				}
+
+				cur.State = res.State
+				cur.Reason = res.Reason
+				cur.CheckScope = res.CheckScope
+				cur.LatencyMS = res.LatencyMS
+				if res.VFSStats != nil || !res.RCReachable {
+					cur.VFSStats = res.VFSStats
+				}
+				cur.CoreStats = res.CoreStats
+				cur.Queue = res.Queue
+				if res.Transferred != nil {
+					cur.RecentSynced = res.Transferred
+				}
+				cur.PausedCount = res.PausedCount
+				cur.Stale = !res.RCReachable
+				cur.LastUpdated = res.CheckedAt
+				if res.State == StateHealthy {
+					cur.BackoffStep = 0
+					cur.BackoffUntil = time.Time{}
+				}
+
+				var newRecentTop int64
+				if len(cur.RecentSynced) > 0 {
+					newRecentTop = cur.RecentSynced[0].Timestamp
+				}
+				var newBytes int64
+				var newInProg, newQueued int
+				if cur.VFSStats != nil && cur.VFSStats.DiskCache != nil {
+					newBytes = cur.VFSStats.DiskCache.BytesUsed
+					newInProg = cur.VFSStats.DiskCache.UploadsInProgress
+					newQueued = cur.VFSStats.DiskCache.UploadsQueued
+				}
+				if cur.State != prevState || cur.Reason != prevReason || cur.Stale != prevStale ||
+					cur.PausedCount != prevPaused || len(cur.Queue) != prevQueueLen ||
+					len(cur.RecentSynced) != prevRecentLen || newRecentTop != prevRecentTop ||
+					newBytes != prevBytes || newInProg != prevInProg || newQueued != prevQueued {
+					m.notifyLocked()
+				}
+			}
+			m.mu.Unlock()
+		}()
 	}
+	wg.Wait()
 }
 
 // RetryQueueItem schedules one paused/queued item if its process generation matches and it is safe.
@@ -779,7 +834,7 @@ func (m *Manager) UpdateConfig(expectedVersion int, newCfg *Config) (*Config, er
 	for _, mc := range reloaded.Mounts {
 		nextOrder = append(nextOrder, mc.ID)
 		if existing, ok := m.mounts[mc.ID]; ok {
-			if existing.State != StateStopped && existing.Config != mc {
+			if existing.State != StateStopped && mountProcessConfigChanged(existing.Config, mc) {
 				existing.NeedsRestart = true
 			}
 			existing.Config = mc
@@ -898,23 +953,101 @@ func (m *Manager) Accounts(ctx context.Context, syncNow bool) []AccountSnapshot 
 	_, mounts, _ := m.Snapshot()
 	if syncNow {
 		m.accounts.SyncAccounts(ctx, mounts)
+		m.hydrateMountQuotas(ctx, true)
 	}
 	return m.accounts.List(mounts)
 }
 
-// HydrateAccountsBackground kicks off non-blocking Microsoft Graph hydration once per unhydrated set.
+// HydrateAccountsBackground kicks off non-blocking Microsoft Graph hydration at most once every 30 seconds.
 func (m *Manager) HydrateAccountsBackground() {
+	now := m.nowFn().UnixNano()
+	last := m.lastHydrateNs.Load()
+	if last != 0 && now-last < int64(30*time.Second) {
+		return
+	}
 	if !m.syncingAcc.CompareAndSwap(false, true) {
 		return
 	}
+	m.lastHydrateNs.Store(now)
 	go func() {
 		defer m.syncingAcc.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_, mounts, _ := m.Snapshot()
 		m.accounts.SyncAccounts(ctx, mounts)
+		m.hydrateMountQuotas(ctx, false)
 		m.BumpSeq()
 	}()
+}
+
+func (m *Manager) hydrateMountQuotas(ctx context.Context, force bool) {
+	if m.graph == nil || m.store == nil {
+		return
+	}
+	remotes, err := m.store.ListOneDriveRemotes()
+	if err != nil {
+		return
+	}
+	remByName := make(map[string]RcloneOneDriveRemote, len(remotes))
+	for _, r := range remotes {
+		remByName[strings.ToLower(r.Name)] = r
+	}
+
+	_, runtimes, _ := m.Snapshot()
+	accList := m.accounts.List(runtimes)
+
+	type targetMount struct {
+		id      string
+		accID   string
+		driveID string
+		curNil  bool
+	}
+	var targets []targetMount
+	for _, rt := range runtimes {
+		if !force && rt.Quota != nil {
+			continue
+		}
+		remName := strings.ToLower(NormalizeRemoteSection(rt.Config.Remote))
+		remMeta := remByName[remName]
+		accID := ""
+		for _, a := range accList {
+			if sliceContainsFold(a.MountIDs, rt.Config.ID) || sliceContainsFold(a.Remotes, remName) {
+				accID = a.ID
+				break
+			}
+		}
+		if accID == "" {
+			continue
+		}
+		targets = append(targets, targetMount{
+			id:      rt.Config.ID,
+			accID:   accID,
+			driveID: strings.TrimSpace(remMeta.DriveID),
+			curNil:  rt.Quota == nil,
+		})
+	}
+
+	for _, tm := range targets {
+		ts, _, snap, remMeta, gErr := m.accounts.GetTokenAndCredentials(tm.accID)
+		if gErr != nil || ts == nil {
+			continue
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		q, qErr := m.graph.GetDriveQuota(qCtx, ts, remMeta.Region, tm.driveID)
+		cancel()
+		if qErr != nil || q == nil {
+			q = snap.Quota
+		}
+		if q == nil {
+			continue
+		}
+		qCopy := *q
+		m.mu.Lock()
+		if cur := m.mounts[tm.id]; cur != nil {
+			cur.Quota = &qCopy
+		}
+		m.mu.Unlock()
+	}
 }
 
 // AccountDiscoveryResponse bundles discoverable OneDrive drives and SharePoint sites for one account.
@@ -1275,6 +1408,12 @@ func (m *Manager) AttachCloudDrive(ctx context.Context, req AttachMountRequest) 
 	if err := m.StartMount(ctx, mountID); err != nil {
 		return nil, err
 	}
+	go func() {
+		qCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		m.hydrateMountQuotas(qCtx, false)
+		m.BumpSeq()
+	}()
 	_, runtimes, _ := m.Snapshot()
 	m.accounts.mu.Lock()
 	m.accounts.refreshDerivedStatusesLocked(runtimes)
@@ -1288,6 +1427,219 @@ func (m *Manager) AttachCloudDrive(ctx context.Context, req AttachMountRequest) 
 		}
 	}
 	return &MountRuntime{Config: newMC, State: StateStarting}, nil
+}
+
+// ChangeMountDriveLetter permanently assigns a new Windows drive letter (D:-Z:) to an existing mount,
+// persists it to mounts.json, and cleanly remounts if the drive was running.
+func (m *Manager) ChangeMountDriveLetter(ctx context.Context, mountID, newLetter string, force bool) (*MountRuntime, error) {
+	dl := normalizeDriveLetterInput(newLetter)
+	if len(dl) != 2 || dl[0] < 'D' || dl[0] > 'Z' {
+		return nil, errors.New("chữ cái ổ đĩa phải nằm từ D: đến Z:")
+	}
+
+	m.mu.RLock()
+	rt, ok := m.mounts[mountID]
+	if !ok {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+	}
+	curLetter := strings.ToUpper(strings.TrimSpace(rt.Config.DriveLetter))
+	wasRunning := rt.State != StateStopped && rt.State != StateStopping
+	m.mu.RUnlock()
+
+	if strings.EqualFold(curLetter, dl) {
+		_, runtimes, _ := m.Snapshot()
+		for i := range runtimes {
+			if runtimes[i].Config.ID == mountID {
+				cp := runtimes[i]
+				return &cp, nil
+			}
+		}
+		return &MountRuntime{Config: rt.Config, State: rt.State}, nil
+	}
+
+	freeLetters, err := m.AvailableDriveLetters()
+	if err != nil {
+		return nil, err
+	}
+	if !sliceContainsFold(freeLetters, dl) {
+		return nil, fmt.Errorf("chữ cái ổ %s đang được sử dụng trên máy", dl)
+	}
+
+	if wasRunning {
+		if err := m.StopMount(ctx, mountID, force); err != nil {
+			return nil, err
+		}
+	}
+
+	cfg, _, _ := m.Snapshot()
+	updated := false
+	for i := range cfg.Mounts {
+		if cfg.Mounts[i].ID == mountID {
+			cfg.Mounts[i].DriveLetter = dl
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		return nil, fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+	}
+	if _, err := m.UpdateConfig(cfg.Version, &cfg); err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	if cur := m.mounts[mountID]; cur != nil {
+		cur.NeedsRestart = false
+	}
+	m.mu.Unlock()
+
+	if wasRunning {
+		if err := m.StartMount(ctx, mountID); err != nil {
+			return nil, err
+		}
+	}
+
+	_, runtimes, _ := m.Snapshot()
+	m.accounts.mu.Lock()
+	m.accounts.refreshDerivedStatusesLocked(runtimes)
+	m.accounts.mu.Unlock()
+	m.BumpSeq()
+
+	for i := range runtimes {
+		if runtimes[i].Config.ID == mountID {
+			cp := runtimes[i]
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+}
+
+func mountProcessConfigChanged(a, b MountConfig) bool {
+	a.Label = ""
+	a.Hidden = false
+	b.Label = ""
+	b.Hidden = false
+	return a != b
+}
+
+func (m *Manager) mutateMountConfig(fn func(*Config) (bool, error)) ([]MountRuntime, error) {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+
+	cfg, _, _ := m.Snapshot()
+	changed, err := fn(&cfg)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		if _, err := m.UpdateConfig(cfg.Version, &cfg); err != nil {
+			return nil, err
+		}
+		m.BumpSeq()
+	}
+	_, runtimes, _ := m.Snapshot()
+	return runtimes, nil
+}
+
+func findMountRuntime(runtimes []MountRuntime, mountID string) (*MountRuntime, error) {
+	for i := range runtimes {
+		if runtimes[i].Config.ID == mountID {
+			cp := runtimes[i]
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+}
+
+// RenameMount updates the custom display label of one mount without restarting its rclone process.
+func (m *Manager) RenameMount(mountID, newLabel string) (*MountRuntime, error) {
+	clean := strings.TrimSpace(newLabel)
+	if clean == "" {
+		return nil, errors.New("tên hiển thị không được để trống")
+	}
+	if strings.ContainsAny(clean, "\r\n\x00") {
+		return nil, errors.New("tên hiển thị chứa ký tự không hợp lệ")
+	}
+	if len([]rune(clean)) > 80 {
+		return nil, errors.New("tên hiển thị tối đa 80 ký tự")
+	}
+
+	runtimes, err := m.mutateMountConfig(func(cfg *Config) (bool, error) {
+		for i := range cfg.Mounts {
+			if cfg.Mounts[i].ID == mountID {
+				if cfg.Mounts[i].Label == clean {
+					return false, nil
+				}
+				cfg.Mounts[i].Label = clean
+				return true, nil
+			}
+		}
+		return false, fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return findMountRuntime(runtimes, mountID)
+}
+
+// SetMountHidden toggles whether a mount is hidden in the main Home drive list.
+func (m *Manager) SetMountHidden(mountID string, hidden bool) (*MountRuntime, error) {
+	runtimes, err := m.mutateMountConfig(func(cfg *Config) (bool, error) {
+		for i := range cfg.Mounts {
+			if cfg.Mounts[i].ID == mountID {
+				if cfg.Mounts[i].Hidden == hidden {
+					return false, nil
+				}
+				cfg.Mounts[i].Hidden = hidden
+				return true, nil
+			}
+		}
+		return false, fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return findMountRuntime(runtimes, mountID)
+}
+
+// MoveMountOrder moves a mount one step "up" or "down" in persistent display order.
+// When skipHidden is true, it swaps with the adjacent mount of the same visibility state.
+func (m *Manager) MoveMountOrder(mountID, direction string, skipHidden bool) ([]MountRuntime, error) {
+	step := 0
+	switch strings.ToLower(strings.TrimSpace(direction)) {
+	case "up":
+		step = -1
+	case "down":
+		step = 1
+	default:
+		return nil, errors.New("hướng di chuyển phải là up hoặc down")
+	}
+
+	return m.mutateMountConfig(func(cfg *Config) (bool, error) {
+		idx := -1
+		for i := range cfg.Mounts {
+			if cfg.Mounts[i].ID == mountID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return false, fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+		}
+		target := -1
+		for i := idx + step; i >= 0 && i < len(cfg.Mounts); i += step {
+			if !skipHidden || cfg.Mounts[i].Hidden == cfg.Mounts[idx].Hidden {
+				target = i
+				break
+			}
+		}
+		if target < 0 {
+			return false, nil
+		}
+		cfg.Mounts[idx], cfg.Mounts[target] = cfg.Mounts[target], cfg.Mounts[idx]
+		return true, nil
+	})
 }
 
 // RemoveMount gracefully unmounts one drive, removes it from mounts.json, and optionally deletes its remote & cache.

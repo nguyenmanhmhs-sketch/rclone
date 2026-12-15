@@ -1,3 +1,5 @@
+import { getLang, setLang, t, localizeDriveName, applyStaticI18n } from "./i18n.js";
+
 const state = {
   sessionToken: "",
   csrfToken: "",
@@ -8,16 +10,36 @@ const state = {
   cfg: null,
   supportedFlags: {},
   selectedAccountId: "",
+  lastCompletedOAuthId: "",
   discoveryByAccount: {},
   siteDrives: {},
+  loadingSites: {},
+  siteDriveErrors: {},
+  lastHomeKey: "",
+  lastFeedKey: "",
+  lastCloudKey: "",
+  lastQueueKey: "",
   avatarUrls: {},
   searchQuery: "",
+  showHidden: false,
+  bootId: "",
+  lastOpenAt: 0,
+  lastOpenId: "",
   attachContext: null,
+  letterContext: null,
+  renameContext: null,
   folderCtx: null,
+  autoAttaching: {},
 };
 
 const STORAGE_KEY = "winmgr_session_v1";
 const el = (id) => document.getElementById(id);
+
+window.addEventListener("unhandledrejection", (ev) => {
+  if (ev.reason) {
+    toast(ev.reason.message || String(ev.reason));
+  }
+});
 
 function toast(msg, ms = 4200) {
   const box = el("toast");
@@ -59,9 +81,28 @@ function loadSessionLocal() {
   return false;
 }
 
-async function apiFetch(path, opts = {}) {
+window.addEventListener("storage", (ev) => {
+  if (ev.key !== STORAGE_KEY || !ev.newValue) return;
+  try {
+    const parsed = JSON.parse(ev.newValue);
+    if (parsed && parsed.sessionToken && parsed.csrfToken && parsed.sessionToken !== state.sessionToken) {
+      state.sessionToken = parsed.sessionToken;
+      state.csrfToken = parsed.csrfToken;
+      if (state.pairTimer) {
+        clearInterval(state.pairTimer);
+        state.pairTimer = null;
+      }
+      el("pairing-panel").classList.add("hidden");
+      el("app-shell").classList.remove("hidden");
+      refreshState().catch(() => {});
+    }
+  } catch { /* ignore */ }
+});
+
+async function apiFetch(path, opts = {}, retriedAfterSync = false) {
+  const usedToken = state.sessionToken;
   const headers = new Headers(opts.headers || {});
-  if (state.sessionToken) headers.set("X-WinMgr-Session", state.sessionToken);
+  if (usedToken) headers.set("X-WinMgr-Session", usedToken);
   if (opts.method && opts.method !== "GET") {
     if (state.csrfToken) headers.set("X-WinMgr-CSRF", state.csrfToken);
     headers.set("X-Idempotency-Key", makeReqId());
@@ -71,8 +112,17 @@ async function apiFetch(path, opts = {}) {
   }
   const resp = await fetch(path, { credentials: "same-origin", ...opts, headers });
   if (resp.status === 401) {
-    disconnectSession(true);
-    throw new Error("Phiên điều khiển đã hết hạn. Vui lòng xác nhận trên System Tray.");
+    // Another open Cloud Drive window may have refreshed the shared cookie/localStorage token.
+    if (!retriedAfterSync && loadSessionLocal() && state.sessionToken && state.sessionToken !== usedToken) {
+      return apiFetch(path, opts, true);
+    }
+    if (state.sessionToken && state.sessionToken !== usedToken) {
+      return apiFetch(path, opts, true);
+    }
+    if (!opts.skipDisconnect) {
+      disconnectSession(true);
+    }
+    throw new Error(t("msg.sessionExpired"));
   }
   if (!resp.ok) {
     const text = await resp.text();
@@ -81,7 +131,12 @@ async function apiFetch(path, opts = {}) {
   return resp;
 }
 
+let disconnectPanelTimer = null;
+
 function disconnectSession(autoRestartPairing = false) {
+  if (pairingPromise && !state.sessionToken) {
+    return;
+  }
   state.sessionToken = "";
   state.csrfToken = "";
   saveSessionLocal();
@@ -93,13 +148,29 @@ function disconnectSession(autoRestartPairing = false) {
     clearInterval(state.pairTimer);
     state.pairTimer = null;
   }
-  el("pairing-panel").classList.remove("hidden");
-  el("app-shell").classList.add("hidden");
+  if (disconnectPanelTimer) {
+    clearTimeout(disconnectPanelTimer);
+    disconnectPanelTimer = null;
+  }
+  if (!autoRestartPairing || !state.latest) {
+    el("pairing-panel").classList.remove("hidden");
+    el("app-shell").classList.add("hidden");
+  } else {
+    // Wait briefly before flashing pairing UI so <50ms silent re-auth causes zero flicker.
+    disconnectPanelTimer = setTimeout(() => {
+      disconnectPanelTimer = null;
+      if (!state.sessionToken) {
+        el("pairing-panel").classList.remove("hidden");
+        el("app-shell").classList.add("hidden");
+      }
+    }, 300);
+  }
   if (autoRestartPairing) {
     beginAutoPairing().catch(() => {});
   }
 }
 
+let sseRetryTimer = null;
 function connectSSE() {
   if (state.eventSource) state.eventSource.close();
   const es = new EventSource("/api/events");
@@ -107,7 +178,15 @@ function connectSSE() {
     refreshState().catch(() => {});
   });
   es.onerror = () => {
-    if (!state.sessionToken) es.close();
+    if (!state.sessionToken) {
+      es.close();
+      return;
+    }
+    if (sseRetryTimer) return;
+    sseRetryTimer = setTimeout(() => {
+      sseRetryTimer = null;
+      if (state.sessionToken) refreshState().catch(() => {});
+    }, 2000);
   };
   state.eventSource = es;
 }
@@ -131,13 +210,32 @@ function initialsFrom(name, email) {
   return src.slice(0, 2).toUpperCase();
 }
 
+function displayMountLabel(m) {
+  const raw = m.config.label || m.config.remote;
+  return localizeDriveName(raw);
+}
+
+function switchLanguage(lang) {
+  const normalized = setLang(lang);
+  el("lang-select").value = normalized;
+  el("cfg-lang").value = normalized;
+  state.lastHomeKey = "";
+  state.lastFeedKey = "";
+  state.lastCloudKey = "";
+  state.lastQueueKey = "";
+  renderAll();
+  if (state.cfg && !el("settings-modal").classList.contains("hidden")) {
+    fillMountForm();
+  }
+}
+
 function pillClassForAccountStatus(st) {
   switch (st) {
-    case "up_to_date": return { cls: "green", text: "Đã cập nhật" };
-    case "syncing": return { cls: "blue", text: "Đang đồng bộ" };
-    case "needs_auth": return { cls: "red", text: "Cần đăng nhập lại" };
-    case "warning": return { cls: "yellow", text: "Cần chú ý" };
-    default: return { cls: "gray", text: "Chưa kết nối" };
+    case "up_to_date": return { cls: "green", text: t("acc.upToDate") };
+    case "syncing": return { cls: "blue", text: t("acc.syncing") };
+    case "needs_auth": return { cls: "red", text: t("acc.needsAuth") };
+    case "warning": return { cls: "yellow", text: t("acc.warning") };
+    default: return { cls: "gray", text: t("acc.offline") };
   }
 }
 
@@ -145,27 +243,27 @@ function badgeForMountState(m) {
   switch (m.state) {
     case "HEALTHY":
       if (m.vfsStats && m.vfsStats.diskCache && (m.vfsStats.diskCache.uploadsInProgress > 0 || m.vfsStats.diskCache.uploadsQueued > 0)) {
-        return { cls: "blue", text: "Đang đồng bộ" };
+        return { cls: "blue", text: t("state.syncing") };
       }
-      return { cls: "green", text: "Đang hoạt động" };
-    case "STARTING": return { cls: "blue", text: "Đang khởi động..." };
-    case "STOPPING": return { cls: "yellow", text: "Đang tạm tháo..." };
-    case "STOPPED": return { cls: "gray", text: "Đã tạm tháo" };
-    case "NEEDS_AUTH": return { cls: "red", text: "Hết hạn đăng nhập" };
+      return { cls: "green", text: t("state.healthy") };
+    case "STARTING": return { cls: "blue", text: t("state.starting") };
+    case "STOPPING": return { cls: "yellow", text: t("state.stopping") };
+    case "STOPPED": return { cls: "gray", text: t("state.stopped") };
+    case "NEEDS_AUTH": return { cls: "red", text: t("state.needsAuth") };
     case "DEGRADED":
-    case "BACKOFF": return { cls: "yellow", text: "Cần chú ý" };
-    case "FAILED": return { cls: "red", text: "Lỗi gắn ổ" };
-    default: return { cls: "gray", text: m.state || "Chờ" };
+    case "BACKOFF": return { cls: "yellow", text: t("state.attention") };
+    case "FAILED": return { cls: "red", text: t("state.failed") };
+    default: return { cls: "gray", text: t("state.waiting") };
   }
 }
 
 function explainErrorKind(kind) {
   switch (kind) {
-    case "locked": return "Tệp đang được người khác mở (423). Hãy đóng tệp rồi bấm Thử lại.";
-    case "auth": return "Phiên Microsoft hết hạn (401/403). Cần đăng nhập lại trên trình duyệt.";
-    case "permanent": return "Tên tệp/đường dẫn vượt giới hạn hoặc trùng tên.";
-    case "transient": return "Mạng hoặc SharePoint tạm gián đoạn.";
-    default: return "Lỗi đồng bộ.";
+    case "locked": return t("activity.errLocked");
+    case "auth": return t("activity.errAuth");
+    case "permanent": return t("activity.errPermanent");
+    case "transient": return t("activity.errTransient");
+    default: return t("activity.errDefault");
   }
 }
 
@@ -182,12 +280,54 @@ async function ensureAvatarLoaded(acc) {
   }
 }
 
+let refreshInFlight = null;
+let refreshQueued = false;
+
 async function refreshState() {
-  const resp = await apiFetch("/api/state");
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return refreshInFlight;
+  }
+  refreshInFlight = (async () => {
+    try {
+      await fetchAndApplyState();
+    } finally {
+      refreshInFlight = null;
+      if (refreshQueued) {
+        refreshQueued = false;
+        refreshState().catch(() => {});
+      }
+    }
+  })();
+  return refreshInFlight;
+}
+
+async function fetchAndApplyState(fetchOpts = {}) {
+  const resp = await apiFetch("/api/state", fetchOpts);
   const data = await resp.json();
+  if (state.bootId && data.bootId && data.bootId !== state.bootId) {
+    window.location.reload();
+    return;
+  }
+  if (data.bootId) state.bootId = data.bootId;
   state.latest = data;
   state.supportedFlags = data.supportedFlags || {};
   const accounts = data.accounts || [];
+  const oauth = data.oauth || data.pkce;
+  if (oauth && oauth.status === "completed" && oauth.accountId && oauth.id !== state.lastCompletedOAuthId) {
+    state.lastCompletedOAuthId = oauth.id;
+    state.selectedAccountId = oauth.accountId;
+    delete state.discoveryByAccount[oauth.accountId];
+    loadAccountDiscovery(oauth.accountId).then(async (discData) => {
+      const targetAcc = ((state.latest && state.latest.accounts) || []).find((a) => a.id === oauth.accountId);
+      const drives = (discData && discData.myDrives) || [];
+      if (targetAcc && (!targetAcc.mountIds || targetAcc.mountIds.length === 0) && drives.length > 0 && !drives[0].mountedDrive) {
+        await autoAttachDrive(targetAcc, drives[0], "", "", null, true);
+      } else {
+        toast(t("oauth.connectedToast", { name: oauth.accountEmail || oauth.accountName || "Microsoft" }));
+      }
+    }).catch(() => {});
+  }
   if (accounts.length > 0 && (!state.selectedAccountId || !accounts.some((a) => a.id === state.selectedAccountId))) {
     state.selectedAccountId = accounts[0].id;
   }
@@ -209,13 +349,26 @@ function renderAll() {
   renderTrashCloudLinks();
 }
 
+function friendlySummaryText(summary) {
+  switch (summary && summary.color) {
+    case "green": return t("summary.green");
+    case "blue": return t("summary.blue", { count: summary.uploading || 0 });
+    case "red": return t("summary.red");
+    case "yellow": return t("summary.yellow");
+    case "gray": return t("summary.gray");
+    default: return t("summary.checking");
+  }
+}
+
 function renderTopStatus() {
   const { summary, mounts } = state.latest;
   el("status-dot").className = `dot ${summary.color || "gray"}`;
   const activeCount = (mounts || []).filter((m) => m.state !== "STOPPED").length;
-  el("summary-label").textContent = summary.uploading > 0
-    ? `Đang tải lên ${summary.uploading} tệp...`
-    : `${summary.label} · ${activeCount}/${(mounts || []).length} ổ đang bật`;
+  el("summary-label").textContent = t("summary.activeCount", {
+    text: friendlySummaryText(summary),
+    active: activeCount,
+    total: (mounts || []).length,
+  });
 
   const qTotal = (summary.uploading || 0) + (summary.queued || 0) + (summary.paused || 0);
   const qBadge = el("queue-badge");
@@ -223,8 +376,13 @@ function renderTopStatus() {
   qBadge.classList.toggle("hidden", qTotal === 0);
 
   const speeds = (mounts || []).map((m) => (m.coreStats ? m.coreStats.speed : 0)).filter((s) => s > 0);
-  const speedText = speeds.length > 0 ? `Tốc độ: ${formatBytes(speeds.reduce((a, b) => a + b, 0))}/s` : "Tốc độ: Nhàn rỗi";
-  el("stat-queue").textContent = `${speedText} · Đang đẩy: ${summary.uploading} · Chờ: ${summary.queued} · Tạm dừng: ${summary.paused}`;
+  const speedText = speeds.length > 0 ? t("activity.speed", { speed: formatBytes(speeds.reduce((a, b) => a + b, 0)) }) : t("activity.idle");
+  el("stat-queue").textContent = t("activity.statsLine", {
+    speedText,
+    up: summary.uploading,
+    q: summary.queued,
+    paused: summary.paused,
+  });
 }
 
 function applyAvatarVisual(acc, imgEl, fallbackEl) {
@@ -248,19 +406,23 @@ function renderAccountChrome() {
   applyAvatarVisual(activeAcc, el("pop-avatar-img"), el("pop-avatar-fallback"));
 
   if (activeAcc) {
-    el("pop-greeting").textContent = `Xin chào, ${activeAcc.displayName || "bạn"}!`;
-    el("pop-email").textContent = activeAcc.email || "Tài khoản Microsoft";
+    el("pop-greeting").textContent = t("pop.greetingUser", { name: activeAcc.displayName || "User" });
+    el("pop-email").textContent = activeAcc.email || t("pop.emailFallback");
     el("btn-popover-disconnect").disabled = false;
     if (activeAcc.quota && activeAcc.quota.total > 0) {
       el("pop-quota-card").classList.remove("hidden");
-      el("pop-quota-text").textContent = `☁ Đã dùng ${activeAcc.quota.percent}% của ${formatBytes(activeAcc.quota.total)} (${formatBytes(activeAcc.quota.used)})`;
+      el("pop-quota-text").textContent = t("pop.quotaUsed", {
+        pct: activeAcc.quota.percent,
+        total: formatBytes(activeAcc.quota.total),
+        used: formatBytes(activeAcc.quota.used),
+      });
       el("pop-quota-bar").style.width = `${Math.min(100, Math.max(2, activeAcc.quota.percent))}%`;
     } else {
       el("pop-quota-card").classList.add("hidden");
     }
   } else {
-    el("pop-greeting").textContent = "Chưa đăng nhập tài khoản";
-    el("pop-email").textContent = "Bấm + Thêm tài khoản để mở trình duyệt đăng nhập Microsoft";
+    el("pop-greeting").textContent = t("pop.greetingEmpty");
+    el("pop-email").textContent = t("pop.emailEmpty");
     el("btn-popover-disconnect").disabled = true;
     el("pop-quota-card").classList.add("hidden");
   }
@@ -280,7 +442,7 @@ function renderAccountChrome() {
     const strong = document.createElement("strong");
     strong.textContent = acc.displayName || acc.email;
     const sub = document.createElement("span");
-    sub.textContent = acc.email || `${(acc.mountIds || []).length} ổ đĩa`;
+    sub.textContent = acc.email || t("acc.drivesCount", { count: (acc.mountIds || []).length });
     meta.append(strong, sub);
 
     const badge = pillClassForAccountStatus(acc.status);
@@ -311,11 +473,11 @@ function renderOAuthBanner() {
       box.classList.remove("hidden");
       box.replaceChildren();
       const msg = document.createElement("span");
-      msg.textContent = `Đăng nhập Microsoft chưa xong: ${oauth.error}`;
+      msg.textContent = t("oauth.errBanner", { err: oauth.error });
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "btn small primary";
-      retryBtn.textContent = "Thử lại";
+      retryBtn.textContent = t("oauth.retry");
       retryBtn.onclick = () => startBrowserOAuth();
       box.append(msg, retryBtn);
       return;
@@ -327,9 +489,7 @@ function renderOAuthBanner() {
   box.classList.remove("hidden");
   box.replaceChildren();
   const txt = document.createElement("span");
-  txt.textContent = oauth.browserOpened
-    ? "Trình duyệt đã tự mở! Hãy chọn tài khoản Microsoft của bạn và bấm Chấp nhận để hoàn tất..."
-    : "Vui lòng bấm liên kết bên cạnh để mở trình duyệt đăng nhập Microsoft:";
+  txt.textContent = oauth.browserOpened ? t("oauth.browserOpened") : t("oauth.manualLink");
 
   const acts = document.createElement("div");
   acts.className = "row-gap";
@@ -338,11 +498,11 @@ function renderOAuthBanner() {
   a.target = "_blank";
   a.rel = "noopener noreferrer";
   a.className = "btn small primary";
-  a.textContent = "Mở trình duyệt ngay";
+  a.textContent = t("oauth.openBrowserNow");
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
   cancelBtn.className = "btn small";
-  cancelBtn.textContent = "Hủy";
+  cancelBtn.textContent = t("oauth.cancel");
   cancelBtn.onclick = async () => {
     await apiFetch("/api/oauth/login/cancel", { method: "POST", body: "{}" });
     await refreshState();
@@ -356,123 +516,493 @@ function renderHome() {
   const heroIcon = el("hero-icon");
   heroIcon.className = `hero-badge ${summary.color || "gray"}`;
   if (summary.color === "green") {
-    el("hero-title").textContent = "Đã cập nhật";
-    el("hero-sub").textContent = "Tất cả ổ đĩa đang chạy mượt mà và sẵn sàng làm việc.";
+    el("hero-title").textContent = t("home.heroGreenTitle");
+    el("hero-sub").textContent = t("home.heroGreenSub");
   } else if (summary.color === "blue") {
-    el("hero-title").textContent = "Đang đồng bộ";
-    el("hero-sub").textContent = `Đang tải lên ${summary.uploading} tệp, chờ ${summary.queued} tệp.`;
+    el("hero-title").textContent = t("home.heroBlueTitle");
+    el("hero-sub").textContent = t("home.heroBlueSub", { up: summary.uploading, q: summary.queued });
   } else if (summary.color === "red") {
-    el("hero-title").textContent = "Cần đăng nhập lại Microsoft";
-    el("hero-sub").textContent = summary.reason || "Một ổ đĩa cần xác thực lại trên trình duyệt.";
+    el("hero-title").textContent = t("home.heroRedTitle");
+    el("hero-sub").textContent = t("home.heroRedSub");
   } else if (summary.color === "yellow") {
-    el("hero-title").textContent = "Cần bạn chú ý";
-    el("hero-sub").textContent = summary.reason || "Có tệp đang tạm dừng đồng bộ.";
+    el("hero-title").textContent = t("home.heroYellowTitle");
+    el("hero-sub").textContent = summary.paused > 0
+      ? t("home.heroYellowPaused", { paused: summary.paused })
+      : t("home.heroYellowSlow");
   } else {
-    el("hero-title").textContent = "Các ổ đĩa đang tạm tháo";
-    el("hero-sub").textContent = "Bấm Bật ổ hoặc gắn thêm OneDrive / SharePoint mới.";
+    el("hero-title").textContent = t("home.heroGrayTitle");
+    el("hero-sub").textContent = t("home.heroGraySub");
   }
 
   const q = state.searchQuery.trim().toLowerCase();
-  const list = el("home-mounts-list");
-  list.replaceChildren();
-  const filtered = (mounts || []).filter((m) => {
+  const accounts = (state.latest && state.latest.accounts) || [];
+  const allMounts = mounts || [];
+  const hiddenCount = allMounts.filter((m) => !!m.config.hidden).length;
+  const filtered = allMounts.filter((m) => {
+    if (!q && m.config.hidden && !state.showHidden) return false;
     if (!q) return true;
-    return [m.config.drive_letter, m.config.label, m.config.remote, m.config.account_email].some(
+    return [m.config.drive_letter, m.config.label, displayMountLabel(m), m.config.remote, m.config.account_email].some(
       (s) => s && s.toLowerCase().includes(q)
     );
   });
 
-  if (filtered.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = q ? "Không tìm thấy ổ đĩa khớp từ khóa." : "Chưa có ổ đĩa nào được gắn. Bấm 'Gắn thêm ổ OneDrive / SharePoint' để bắt đầu.";
-    list.append(empty);
-  }
+  const homeKey = JSON.stringify({
+    lang: getLang(),
+    q,
+    showHidden: state.showHidden,
+    hiddenCount,
+    acc: accounts.map((a) => [a.id, a.email, a.mountIds, a.quota ? a.quota.used : -1, a.quota ? a.quota.total : -1]),
+    ms: filtered.map((m) => [
+      m.config.id,
+      m.config.drive_letter,
+      m.config.label,
+      !!m.config.hidden,
+      m.config.account_email,
+      m.state,
+      m.needsRestart,
+      m.vfsStats && m.vfsStats.diskCache ? m.vfsStats.diskCache.bytesUsed : 0,
+      m.vfsStats && m.vfsStats.diskCache ? m.vfsStats.diskCache.uploadsInProgress : 0,
+      m.vfsStats && m.vfsStats.diskCache ? m.vfsStats.diskCache.uploadsQueued : 0,
+      m.quota ? m.quota.used : -1,
+      m.quota ? m.quota.total : -1,
+    ]),
+  });
 
-  for (const m of filtered) {
-    const row = document.createElement("div");
-    row.className = "drive-row";
+  const list = el("home-mounts-list");
+  if (homeKey !== state.lastHomeKey) {
+    state.lastHomeKey = homeKey;
+    list.replaceChildren();
+    if (filtered.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = q ? t("home.emptySearch") : (hiddenCount > 0 ? t("home.allHidden") : t("home.emptyNone"));
+      list.append(empty);
+    }
 
-    const info = document.createElement("div");
-    info.className = "drive-info";
-    const letter = document.createElement("span");
-    letter.className = "drive-letter";
-    letter.textContent = m.config.drive_letter;
-    const meta = document.createElement("div");
-    meta.className = "drive-meta";
-    const strong = document.createElement("strong");
-    strong.textContent = m.config.label || m.config.remote;
-    const sub = document.createElement("small");
-    const usedBytes = m.vfsStats && m.vfsStats.diskCache ? m.vfsStats.diskCache.bytesUsed : 0;
-    const accLabel = m.config.account_email ? `${m.config.account_email} · ` : "";
-    sub.textContent = `${accLabel}Cache ${formatBytes(usedBytes)}${m.needsRestart ? " · Cần khởi động lại ổ" : ""}`;
-    meta.append(strong, sub);
-    info.append(letter, meta);
+    for (let idx = 0; idx < filtered.length; idx++) {
+      const m = filtered[idx];
+      const row = document.createElement("div");
+      row.className = "drive-row" + (m.state !== "STOPPED" ? " clickable-drive" : "") + (m.config.hidden ? " is-hidden" : "");
+      if (m.state !== "STOPPED") {
+        row.title = t("home.dblClickHint", { letter: m.config.drive_letter });
+        row.onclick = (ev) => {
+          if (ev.target.closest("button, a, input, select")) return;
+          openDriveFolder(m.config.id);
+        };
+      }
 
-    const acts = document.createElement("div");
-    acts.className = "row-gap";
+      const head = document.createElement("div");
+      head.className = "drive-row-head";
 
-    const st = badgeForMountState(m);
-    const pill = document.createElement("span");
-    pill.className = `status-pill ${st.cls}`;
-    pill.textContent = st.text;
+      const info = document.createElement("div");
+      info.className = "drive-info";
+      const letter = document.createElement("span");
+      letter.className = "drive-letter";
+      letter.textContent = m.config.drive_letter;
+      const meta = document.createElement("div");
+      meta.className = "drive-meta";
+      const strong = document.createElement("strong");
+      strong.textContent = displayMountLabel(m);
+      const sub = document.createElement("small");
+      const usedBytes = m.vfsStats && m.vfsStats.diskCache ? m.vfsStats.diskCache.bytesUsed : 0;
+      const linkedAcc = accounts.find((a) => (a.mountIds || []).includes(m.config.id));
+      const accEmail = m.config.account_email || (linkedAcc && (linkedAcc.email || linkedAcc.displayName)) || "";
+      const accLabel = accEmail ? `${accEmail} · ` : "";
+      const cacheText = usedBytes > 0 ? t("home.cacheSize", { size: formatBytes(usedBytes) }) : t("home.readyLocal");
+      sub.textContent = `${accLabel}${cacheText}${m.needsRestart ? t("home.needsRestart") : ""}`;
+      meta.append(strong, sub);
+      info.append(letter, meta);
 
-    const btnOpen = document.createElement("button");
-    btnOpen.type = "button";
-    btnOpen.className = "btn small";
-    btnOpen.textContent = `Mở ${m.config.drive_letter}`;
-    btnOpen.disabled = m.state === "STOPPED";
-    btnOpen.onclick = () => openDriveFolder(m.config.id);
+      const headRight = document.createElement("div");
+      headRight.className = "drive-head-right";
 
-    const btnToggle = document.createElement("button");
-    btnToggle.type = "button";
-    btnToggle.className = m.state === "STOPPED" ? "btn small primary" : "btn small";
-    btnToggle.textContent = m.state === "STOPPED" ? "Bật ổ" : "Tạm tháo";
-    btnToggle.onclick = () => toggleMount(m);
+      if (!q && filtered.length > 1) {
+        const btnUp = document.createElement("button");
+        btnUp.type = "button";
+        btnUp.className = "btn btn-icon-mini";
+        btnUp.textContent = "↑";
+        btnUp.title = t("btn.moveUpTitle");
+        btnUp.setAttribute("aria-label", t("btn.moveUpTitle"));
+        btnUp.disabled = idx === 0;
+        btnUp.onclick = () => moveMountOrder(m, "up");
 
-    const btnRemove = document.createElement("button");
-    btnRemove.type = "button";
-    btnRemove.className = "btn small danger";
-    btnRemove.title = "Gỡ ổ khỏi máy (giữ nguyên dữ liệu trên mây)";
-    btnRemove.textContent = "Gỡ";
-    btnRemove.onclick = () => removeMountWithConfirm(m);
+        const btnDown = document.createElement("button");
+        btnDown.type = "button";
+        btnDown.className = "btn btn-icon-mini";
+        btnDown.textContent = "↓";
+        btnDown.title = t("btn.moveDownTitle");
+        btnDown.setAttribute("aria-label", t("btn.moveDownTitle"));
+        btnDown.disabled = idx === filtered.length - 1;
+        btnDown.onclick = () => moveMountOrder(m, "down");
 
-    acts.append(pill, btnOpen, btnToggle, btnRemove);
-    row.append(info, acts);
-    list.append(row);
+        headRight.append(btnUp, btnDown);
+      }
+
+      const btnHide = document.createElement("button");
+      btnHide.type = "button";
+      btnHide.className = "btn btn-icon-mini";
+      btnHide.textContent = m.config.hidden ? t("btn.unhideMount") : t("btn.hideMount");
+      btnHide.title = m.config.hidden ? t("btn.unhideMountTitle") : t("btn.hideMountTitle");
+      btnHide.onclick = () => toggleMountHidden(m);
+      headRight.append(btnHide);
+
+      if (m.config.hidden) {
+        const hiddenPill = document.createElement("span");
+        hiddenPill.className = "status-pill gray";
+        hiddenPill.textContent = t("home.hiddenBadge");
+        headRight.append(hiddenPill);
+      }
+
+      const st = badgeForMountState(m);
+      const pill = document.createElement("span");
+      pill.className = `status-pill ${st.cls}`;
+      pill.textContent = st.text;
+      headRight.append(pill);
+      head.append(info, headRight);
+
+      const acts = document.createElement("div");
+      acts.className = "drive-row-actions";
+
+      const btnOpen = document.createElement("button");
+      btnOpen.type = "button";
+      btnOpen.className = "btn small";
+      btnOpen.textContent = t("btn.openDrive", { letter: m.config.drive_letter });
+      btnOpen.disabled = m.state === "STOPPED";
+      btnOpen.onclick = () => openDriveFolder(m.config.id);
+
+      const btnRename = document.createElement("button");
+      btnRename.type = "button";
+      btnRename.className = "btn small";
+      btnRename.title = t("btn.renameMountTitle");
+      btnRename.textContent = t("btn.renameMount");
+      btnRename.onclick = () => openRenameModal(m);
+
+      const btnToggle = document.createElement("button");
+      btnToggle.type = "button";
+      btnToggle.className = m.state === "STOPPED" ? "btn small primary" : "btn small";
+      btnToggle.textContent = m.state === "STOPPED" ? t("btn.resumeMount") : t("btn.pauseMount");
+      btnToggle.onclick = () => toggleMount(m);
+
+      const btnLetter = document.createElement("button");
+      btnLetter.type = "button";
+      btnLetter.className = "btn small";
+      btnLetter.title = t("btn.changeLetterTitle");
+      btnLetter.textContent = t("btn.changeLetter");
+      btnLetter.onclick = () => openLetterModal(m);
+
+      const btnRemove = document.createElement("button");
+      btnRemove.type = "button";
+      btnRemove.className = "btn small danger";
+      btnRemove.title = t("btn.removeMountTitle");
+      btnRemove.textContent = t("btn.removeMount");
+      btnRemove.onclick = () => removeMountWithConfirm(m);
+
+      acts.append(btnOpen, btnRename, btnLetter, btnToggle, btnRemove);
+
+      const foot = document.createElement("div");
+      foot.className = "drive-row-foot";
+
+      const quota = m.quota || (linkedAcc && linkedAcc.quota) || null;
+      const quotaWrap = document.createElement("div");
+      quotaWrap.className = "drive-quota";
+      if (quota && quota.total > 0) {
+        const pct = Math.min(100, Math.max(0, quota.percent || Math.round((quota.used * 100) / quota.total)));
+        const qLbl = document.createElement("span");
+        qLbl.className = "drive-quota-text";
+        qLbl.textContent = t("home.quotaUsedPct", {
+          used: formatBytes(quota.used),
+          total: formatBytes(quota.total),
+          pct,
+        });
+        const barWrap = document.createElement("div");
+        barWrap.className = "bar-wrap";
+        const barFill = document.createElement("div");
+        barFill.className = "bar-fill" + (pct >= 95 ? " danger" : (pct >= 80 ? " warn" : ""));
+        barFill.style.width = `${Math.max(2, pct)}%`;
+        barWrap.append(barFill);
+        quotaWrap.append(qLbl, barWrap);
+      } else if (quota && quota.used > 0) {
+        const qLbl = document.createElement("span");
+        qLbl.className = "drive-quota-text";
+        qLbl.textContent = t("home.quotaUsedOnly", { used: formatBytes(quota.used) });
+        quotaWrap.append(qLbl);
+      }
+
+      foot.append(quotaWrap, acts);
+      row.append(head, foot);
+      list.append(row);
+    }
+
+    if (!q && hiddenCount > 0) {
+      const hBar = document.createElement("div");
+      hBar.className = "hidden-drives-bar";
+      const hBtn = document.createElement("button");
+      hBtn.type = "button";
+      hBtn.className = "link-btn";
+      hBtn.textContent = state.showHidden
+        ? t("home.hiddenToggleHide", { count: hiddenCount })
+        : t("home.hiddenToggleShow", { count: hiddenCount });
+      hBtn.onclick = () => {
+        state.showHidden = !state.showHidden;
+        renderHome();
+      };
+      hBar.append(hBtn);
+      list.append(hBar);
+    }
   }
 
   // Right notice card
   const authMount = (mounts || []).find((m) => m.state === "NEEDS_AUTH");
+  const unmountedAcc = accounts.find((a) => !a.mountIds || a.mountIds.length === 0);
   const pausedCount = summary.paused || 0;
   const nAct = el("notice-actions");
   nAct.replaceChildren();
   if (authMount) {
-    el("notice-title").textContent = "Cần đăng nhập lại Microsoft";
-    el("notice-desc").textContent = `Ổ ${authMount.config.drive_letter} (${authMount.config.label}) bị hết hạn phiên đăng nhập.`;
+    el("notice-title").textContent = t("home.noticeAuthTitle");
+    el("notice-desc").textContent = t("home.noticeAuthDesc", {
+      letter: authMount.config.drive_letter,
+      label: displayMountLabel(authMount),
+    });
     const b = document.createElement("button");
     b.type = "button";
     b.className = "btn small primary";
-    b.textContent = "Đăng nhập lại trên trình duyệt";
+    b.textContent = t("home.noticeAuthBtn");
     b.onclick = () => startBrowserOAuth("", authMount.config.remote);
     nAct.append(b);
   } else if (pausedCount > 0) {
-    el("notice-title").textContent = `Có ${pausedCount} tệp đang tạm dừng`;
-    el("notice-desc").textContent = "Nhấn để xem nguyên nhân tiếng Việt và thử tải lên lại.";
+    el("notice-title").textContent = t("home.noticePausedTitle", { count: pausedCount });
+    el("notice-desc").textContent = t("home.noticePausedDesc");
     const b = document.createElement("button");
     b.type = "button";
     b.className = "btn small primary";
-    b.textContent = "Mở danh sách Hoạt động";
+    b.textContent = t("home.noticePausedBtn");
     b.onclick = () => switchView("activity");
     nAct.append(b);
+  } else if (unmountedAcc) {
+    const accName = unmountedAcc.email || unmountedAcc.displayName || "Microsoft";
+    el("notice-title").textContent = t("home.noticeUnmountedTitle");
+    el("notice-desc").textContent = t("home.noticeUnmountedDesc", { acc: accName });
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn small primary";
+    b.textContent = t("home.noticeUnmountedBtn");
+    b.onclick = () => {
+      state.selectedAccountId = unmountedAcc.id;
+      b.disabled = true;
+      b.textContent = t("cloud.attaching");
+      loadAccountDiscovery(unmountedAcc.id).then(async (discData) => {
+        const drives = (discData && discData.myDrives) || [];
+        if (drives.length > 0 && !drives[0].mountedDrive) {
+          await autoAttachDrive(unmountedAcc, drives[0], "", "", null, true);
+        } else {
+          switchView("cloud");
+        }
+      }).catch((e) => {
+        toast(e.message);
+        b.disabled = false;
+        b.textContent = t("home.noticeUnmountedBtn");
+      });
+    };
+    nAct.append(b);
   } else {
-    el("notice-title").textContent = "Bạn đã cập nhật xong!";
-    el("notice-desc").textContent = "Mọi thay đổi trên X:, Y:... đều lưu tự động lên OneDrive & SharePoint.";
+    el("notice-title").textContent = t("home.noticeDefaultTitle");
+    el("notice-desc").textContent = t("home.noticeDefaultDesc");
+  }
+
+  renderHomeFeed(mounts, q);
+}
+
+function formatRelativeTime(tsMs) {
+  if (!tsMs || tsMs <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return t("feed.justNow");
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return t("feed.minsAgo", { m: mins });
+  const hrs = Math.floor(mins / 60);
+  return t("feed.hoursAgo", { h: hrs });
+}
+
+function baseFileName(p) {
+  const clean = (p || "").replaceAll("\\", "/");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function renderHomeFeed(mounts, q) {
+  const feedKey = JSON.stringify({
+    lang: getLang(),
+    q,
+    items: (mounts || []).map((m) => [
+      m.config.id,
+      m.state,
+      (m.queue || []).map((x) => [x.id, x.name, x.uploading, x.paused, x.errorKind]),
+      (m.recentSynced || []).slice(0, 6).map((x) => [x.name, x.timestamp, x.error]),
+    ]),
+  });
+  if (feedKey === state.lastFeedKey) return;
+  state.lastFeedKey = feedKey;
+
+  const box = el("home-feed-list");
+  if (!box) return;
+  box.replaceChildren();
+
+  const attentionItems = [];
+  const recentItems = [];
+
+  for (const m of (mounts || [])) {
+    if (m.state === "DEGRADED" || m.state === "FAILED" || m.state === "NEEDS_AUTH" || m.state === "BACKOFF") {
+      const label = displayMountLabel(m);
+      if (!q || label.toLowerCase().includes(q) || m.config.drive_letter.toLowerCase().includes(q)) {
+        attentionItems.push({ kind: "drive-warn", m, cls: m.state === "NEEDS_AUTH" || m.state === "FAILED" ? "red" : "yellow" });
+      }
+    }
+    for (const item of (m.queue || [])) {
+      if (q && !item.name.toLowerCase().includes(q)) continue;
+      attentionItems.push({ kind: "queue", m, item });
+    }
+    for (const tr of (m.recentSynced || [])) {
+      if (q && !tr.name.toLowerCase().includes(q)) continue;
+      if (tr.error) {
+        attentionItems.push({ kind: "failed", m, tr });
+      } else {
+        recentItems.push({ m, tr });
+      }
+    }
+  }
+
+  recentItems.sort((a, b) => (b.tr.timestamp || 0) - (a.tr.timestamp || 0));
+  const topRecent = recentItems.slice(0, 6);
+
+  if (attentionItems.length === 0 && topRecent.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = t("feed.empty");
+    box.append(empty);
+    return;
+  }
+
+  if (attentionItems.length > 0) {
+    const h = document.createElement("div");
+    h.className = "feed-subhead";
+    h.textContent = t("feed.sectionAttention");
+    box.append(h);
+
+    for (const entry of attentionItems.slice(0, 6)) {
+      const row = document.createElement("div");
+      row.className = "feed-item";
+      const ico = document.createElement("span");
+      const meta = document.createElement("div");
+      meta.className = "feed-meta";
+      const title = document.createElement("strong");
+      const sub = document.createElement("small");
+
+      if (entry.kind === "drive-warn") {
+        ico.className = `feed-ico ${entry.cls}`;
+        ico.textContent = "!";
+        title.textContent = t("feed.driveWarning", { letter: entry.m.config.drive_letter, label: displayMountLabel(entry.m) });
+        sub.textContent = badgeForMountState(entry.m).text;
+        meta.append(title, sub);
+        row.append(ico, meta);
+        if (entry.m.state === "NEEDS_AUTH") {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn small primary";
+          btn.textContent = t("home.noticeAuthBtn");
+          btn.onclick = () => startBrowserOAuth("", entry.m.config.remote);
+          row.append(btn);
+        }
+      } else if (entry.kind === "queue") {
+        const it = entry.item;
+        ico.className = `feed-ico ${it.paused ? "yellow" : "blue"}`;
+        ico.textContent = it.paused ? "!" : "↑";
+        title.textContent = baseFileName(it.name) || it.name;
+        const stText = it.paused ? t("feed.statusPaused") : (it.uploading ? t("feed.statusUploading") : t("feed.statusQueued"));
+        sub.textContent = `${entry.m.config.drive_letter} · ${formatBytes(it.size)} · ${stText}`;
+        meta.append(title, sub);
+        row.append(ico, meta);
+        if (it.paused) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn small";
+          btn.textContent = t("feed.retryBtn");
+          btn.onclick = async () => {
+            try {
+              await apiFetch(`/api/queue/${encodeURIComponent(entry.m.config.id)}/retry`, {
+                method: "POST",
+                body: JSON.stringify({ itemId: it.id, processSeq: entry.m.processSeq, force: it.errorKind === "locked" || it.errorKind === "permanent" }),
+              });
+              toast(t("activity.retriedToast"));
+              await refreshState();
+            } catch (e) { toast(e.message); }
+          };
+          row.append(btn);
+        }
+      } else {
+        ico.className = "feed-ico red";
+        ico.textContent = "✕";
+        title.textContent = baseFileName(entry.tr.name) || entry.tr.name;
+        sub.textContent = `${entry.m.config.drive_letter} · ${t("feed.statusFailed")}`;
+        meta.append(title, sub);
+        row.append(ico, meta);
+      }
+      box.append(row);
+    }
+  }
+
+  if (topRecent.length > 0) {
+    const h = document.createElement("div");
+    h.className = "feed-subhead";
+    h.textContent = t("feed.sectionRecent");
+    box.append(h);
+
+    for (const { m, tr } of topRecent) {
+      const row = document.createElement("div");
+      row.className = "feed-item";
+      const ico = document.createElement("span");
+      ico.className = "feed-ico green";
+      ico.textContent = "✓";
+      const meta = document.createElement("div");
+      meta.className = "feed-meta";
+      const title = document.createElement("strong");
+      title.textContent = baseFileName(tr.name) || tr.name;
+      title.title = tr.name;
+      const sub = document.createElement("small");
+      const when = formatRelativeTime(tr.timestamp);
+      const sz = tr.size > 0 ? `${formatBytes(tr.size)} · ` : "";
+      sub.textContent = `${m.config.drive_letter} · ${sz}${t("feed.statusSynced")}${when ? ` · ${when}` : ""}`;
+      meta.append(title, sub);
+      row.append(ico, meta);
+      box.append(row);
+    }
   }
 }
 
-function renderCloudExplorer() {
+function renderCloudExplorer(force = false) {
   const accounts = (state.latest && state.latest.accounts) || [];
+  const mounts = (state.latest && state.latest.mounts) || [];
+  const q = (state.searchQuery || "").trim().toLowerCase();
+  const activeAccId = state.selectedAccountId || (accounts[0] && accounts[0].id) || "";
+  const disc = activeAccId ? state.discoveryByAccount[activeAccId] : null;
+
+  const cloudKey = JSON.stringify({
+    lang: getLang(),
+    activeAccId,
+    q,
+    acc: accounts.map((a) => [a.id, a.displayName, a.email, a.status, a.mountIds]),
+    mounts: mounts.map((m) => [m.config.id, m.config.drive_letter, m.state]),
+    discLoaded: Boolean(disc),
+    myCount: disc && disc.myDrives ? disc.myDrives.length : 0,
+    siteCount: disc && disc.sites ? disc.sites.length : 0,
+    resolved: disc && disc.resolvedSite ? disc.resolvedSite.id : "",
+    siteDrivesKeys: Object.keys(state.siteDrives).sort().map((k) => [k, (state.siteDrives[k] || []).length]),
+    loadingKeys: Object.keys(state.loadingSites).filter((k) => state.loadingSites[k]).sort(),
+    errKeys: Object.entries(state.siteDriveErrors).sort(),
+  });
+  if (!force && cloudKey === state.lastCloudKey) {
+    return;
+  }
+  state.lastCloudKey = cloudKey;
+
   const sel = el("cloud-account-select");
   sel.replaceChildren();
   for (const acc of accounts) {
@@ -491,16 +1021,16 @@ function renderCloudExplorer() {
   const acc = accounts.find((a) => a.id === sel.value) || accounts[0];
   if (!acc) return;
 
-  const disc = state.discoveryByAccount[acc.id];
+  const accDisc = state.discoveryByAccount[acc.id];
   const myList = el("cloud-mydrives-list");
   const sitesList = el("cloud-sites-list");
 
-  if (!disc) {
+  if (!accDisc) {
     myList.replaceChildren();
     sitesList.replaceChildren();
     const p1 = document.createElement("p");
     p1.className = "muted";
-    p1.textContent = "Đang tải danh sách OneDrive & SharePoint từ Microsoft...";
+    p1.textContent = t("cloud.loadingList");
     myList.append(p1);
     if (!renderCloudExplorer._loading[acc.id]) {
       renderCloudExplorer._loading[acc.id] = true;
@@ -512,11 +1042,11 @@ function renderCloudExplorer() {
   }
 
   myList.replaceChildren();
-  const myDrives = disc.myDrives || [];
+  const myDrives = accDisc.myDrives || [];
   if (myDrives.length === 0) {
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = "Không tìm thấy OneDrive nào trên tài khoản này.";
+    p.textContent = t("cloud.noDrives");
     myList.append(p);
   } else {
     for (const d of myDrives) {
@@ -525,15 +1055,14 @@ function renderCloudExplorer() {
   }
 
   sitesList.replaceChildren();
-  if (disc.resolvedSite) {
-    sitesList.append(buildSiteCard(acc, disc.resolvedSite, disc.resolvedDrives || []));
+  if (accDisc.resolvedSite) {
+    sitesList.append(buildSiteCard(acc, accDisc.resolvedSite, accDisc.resolvedDrives || []));
   }
-  const q = (state.searchQuery || "").trim().toLowerCase();
-  const sites = (disc.sites || []).filter((s) => !q || (s.displayName || s.name || "").toLowerCase().includes(q));
-  if (sites.length === 0 && !disc.resolvedSite) {
+  const sites = (accDisc.sites || []).filter((s) => !q || (s.displayName || s.name || "").toLowerCase().includes(q));
+  if (sites.length === 0 && !accDisc.resolvedSite) {
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = "Chưa thấy trang SharePoint nào trong mục tìm kiếm. Hãy dán link trang SharePoint vào ô phía trên để gắn trực tiếp.";
+    p.textContent = t("cloud.spEmpty");
     sitesList.append(p);
   } else {
     for (const s of sites) {
@@ -550,37 +1079,54 @@ function buildDriveCatalogRow(acc, drive, fallbackLabel) {
   const left = document.createElement("div");
   left.className = "drive-meta";
   const strong = document.createElement("strong");
-  strong.textContent = drive.siteName ? `${drive.siteName} — ${drive.name}` : (drive.name || fallbackLabel);
+  const dName = localizeDriveName(drive.name || fallbackLabel);
+  strong.textContent = drive.siteName ? `${drive.siteName} — ${dName}` : dName;
   const small = document.createElement("small");
-  const qText = drive.quota && drive.quota.total > 0 ? `Đã dùng ${formatBytes(drive.quota.used)} / ${formatBytes(drive.quota.total)} · ` : "";
-  small.textContent = `${qText}${drive.driveType === "documentLibrary" ? "Thư viện SharePoint" : "OneDrive"}`;
+  const qText = drive.quota && drive.quota.total > 0
+    ? t("cloud.quotaUsed", { used: formatBytes(drive.quota.used), total: formatBytes(drive.quota.total) })
+    : "";
+  small.textContent = `${qText}${drive.driveType === "documentLibrary" ? t("cloud.typeSharePoint") : t("cloud.typeOneDrive")}`;
   left.append(strong, small);
 
   const right = document.createElement("div");
   right.className = "row-gap";
   if (drive.mountedDrive) {
+    row.classList.add("clickable-drive");
+    row.title = t("home.dblClickHint", { letter: drive.mountedDrive });
+    row.ondblclick = (ev) => {
+      if (ev.target.closest("button, a, input, select")) return;
+      openDriveFolder(drive.mountId);
+    };
     const pill = document.createElement("span");
     pill.className = "status-pill green";
-    pill.textContent = `Đang gắn ở ${drive.mountedDrive}`;
+    pill.textContent = t("cloud.mountedAt", { letter: drive.mountedDrive });
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "btn small";
-    openBtn.textContent = `Mở ${drive.mountedDrive}`;
+    openBtn.textContent = t("btn.openDrive", { letter: drive.mountedDrive });
     openBtn.onclick = () => openDriveFolder(drive.mountId);
-    right.append(pill, openBtn);
+    const letterBtn = document.createElement("button");
+    letterBtn.type = "button";
+    letterBtn.className = "btn small";
+    letterBtn.textContent = t("btn.changeLetter");
+    letterBtn.onclick = () => {
+      const m = ((state.latest && state.latest.mounts) || []).find((x) => x.config.id === drive.mountId);
+      if (m) openLetterModal(m);
+    };
+    right.append(pill, openBtn, letterBtn);
   } else {
     const attachBtn = document.createElement("button");
     attachBtn.type = "button";
     attachBtn.className = "btn small primary";
-    attachBtn.textContent = "+ Gắn làm ổ đĩa";
-    attachBtn.onclick = () => openAttachModal(acc, drive, "", "");
+    attachBtn.textContent = t("cloud.attachBtn");
+    attachBtn.onclick = () => autoAttachDrive(acc, drive, "", "", attachBtn, false);
     right.append(attachBtn);
   }
 
   const folderBtn = document.createElement("button");
   folderBtn.type = "button";
   folderBtn.className = "btn small";
-  folderBtn.textContent = "Chọn thư mục con";
+  folderBtn.textContent = t("cloud.pickFolder");
   folderBtn.onclick = () => openFolderPicker(acc, drive);
   right.append(folderBtn);
 
@@ -602,12 +1148,24 @@ function buildSiteCard(acc, site, preloadedDrives) {
   urlSub.textContent = site.webUrl || site.description || "";
   info.append(title, urlSub);
 
+  const key = `${acc.id}|${site.id}`;
+  const isLoading = Boolean(state.loadingSites[key]);
+  const loadErr = state.siteDriveErrors[key] || "";
+
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "btn small";
-  btn.textContent = preloadedDrives ? "Thu gọn" : "Xem thư viện tài liệu";
+  btn.disabled = isLoading;
+  btn.textContent = isLoading ? t("cloud.loading") : (preloadedDrives ? t("cloud.collapseLibs") : t("cloud.viewLibs"));
   top.append(info, btn);
   card.append(top);
+
+  if (loadErr) {
+    const errP = document.createElement("p");
+    errP.className = "muted";
+    errP.textContent = t("cloud.libErr", { err: loadErr });
+    card.append(errP);
+  }
 
   const libsBox = document.createElement("div");
   libsBox.className = "stack";
@@ -615,7 +1173,7 @@ function buildSiteCard(acc, site, preloadedDrives) {
     if (preloadedDrives.length === 0) {
       const p = document.createElement("p");
       p.className = "muted";
-      p.textContent = "Trang SharePoint này không có thư viện tài liệu khả dụng.";
+      p.textContent = t("cloud.noLibs");
       libsBox.append(p);
     } else {
       for (const d of preloadedDrives) {
@@ -626,33 +1184,43 @@ function buildSiteCard(acc, site, preloadedDrives) {
   }
 
   btn.onclick = async () => {
-    const key = `${acc.id}|${site.id}`;
     if (state.siteDrives[key]) {
       delete state.siteDrives[key];
-      renderCloudExplorer();
+      delete state.siteDriveErrors[key];
+      renderCloudExplorer(true);
       return;
     }
-    btn.disabled = true;
-    btn.textContent = "Đang tải...";
+    state.loadingSites[key] = true;
+    delete state.siteDriveErrors[key];
+    renderCloudExplorer(true);
     try {
       const resp = await apiFetch(`/api/accounts/${encodeURIComponent(acc.id)}/sites/${encodeURIComponent(site.id)}/drives?siteName=${encodeURIComponent(site.displayName || site.name)}`);
       const data = await resp.json();
       state.siteDrives[key] = data.drives || [];
-      renderCloudExplorer();
     } catch (e) {
+      state.siteDriveErrors[key] = e.message;
       toast(e.message);
-      btn.disabled = false;
-      btn.textContent = "Xem thư viện tài liệu";
+    } finally {
+      delete state.loadingSites[key];
+      renderCloudExplorer(true);
     }
   };
   return card;
 }
 
 function renderQueue() {
-  const list = el("queue-list");
-  list.replaceChildren();
   const mounts = (state.latest && state.latest.mounts) || [];
   const qSearch = state.searchQuery.trim().toLowerCase();
+  const queueKey = JSON.stringify({
+    lang: getLang(),
+    qSearch,
+    q: mounts.map((m) => [m.config.id, m.processSeq, (m.queue || []).map((x) => [x.id, x.paused, x.uploading, x.tries, x.errorKind])]),
+  });
+  if (queueKey === state.lastQueueKey) return;
+  state.lastQueueKey = queueKey;
+
+  const list = el("queue-list");
+  list.replaceChildren();
   let count = 0;
 
   for (const m of mounts) {
@@ -669,7 +1237,7 @@ function renderQueue() {
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "btn small primary";
-      retryBtn.textContent = "Đẩy lại ngay";
+      retryBtn.textContent = t("activity.retryOne");
       retryBtn.disabled = Boolean(q.uploading);
       retryBtn.onclick = async () => {
         try {
@@ -677,7 +1245,7 @@ function renderQueue() {
             method: "POST",
             body: JSON.stringify({ itemId: q.id, processSeq: m.processSeq, force: q.errorKind === "locked" || q.errorKind === "permanent" }),
           });
-          toast("Đã xếp lịch tải lên lại.");
+          toast(t("activity.retriedToast"));
           await refreshState();
         } catch (e) { toast(e.message); }
       };
@@ -685,14 +1253,25 @@ function renderQueue() {
 
       const meta = document.createElement("p");
       meta.className = "muted";
-      const badge = q.paused ? "TẠM DỪNG" : (q.uploading ? "ĐANG ĐẨY" : "ĐANG CHỜ");
-      meta.textContent = `${badge} · ${formatBytes(q.size)} · Lần thử: ${q.tries} · ${explainErrorKind(q.errorKind)}`;
+      const badge = q.paused ? t("activity.badgePaused") : (q.uploading ? t("activity.badgeUploading") : t("activity.badgeQueued"));
+      meta.textContent = t("activity.itemMeta", {
+        badge,
+        size: formatBytes(q.size),
+        tries: q.tries,
+        reason: explainErrorKind(q.errorKind),
+      });
       card.append(top, meta);
       if (q.lastError) {
+        const det = document.createElement("details");
+        det.className = "details-box";
+        const sum = document.createElement("summary");
+        sum.textContent = t("activity.techDetails");
         const pre = document.createElement("pre");
         pre.className = "codebox muted";
+        pre.style.marginTop = "8px";
         pre.textContent = q.lastError;
-        card.append(pre);
+        det.append(sum, pre);
+        card.append(det);
       }
       list.append(card);
     }
@@ -701,7 +1280,7 @@ function renderQueue() {
   if (count === 0) {
     const empty = document.createElement("div");
     empty.className = "card muted";
-    empty.textContent = "Không có tệp nào đang chờ hoặc bị lỗi đồng bộ.";
+    empty.textContent = t("activity.empty");
     list.append(empty);
   }
 }
@@ -713,23 +1292,32 @@ function renderTrashCloudLinks() {
   for (const m of mounts) {
     const row = document.createElement("div");
     row.className = "drive-row";
+    const head = document.createElement("div");
+    head.className = "drive-row-head";
     const lbl = document.createElement("strong");
-    lbl.textContent = `[${m.config.drive_letter}] ${m.config.label || m.config.remote}`;
+    lbl.textContent = `[${m.config.drive_letter}] ${displayMountLabel(m)}`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn small";
-    btn.textContent = "Mở trên web đám mây";
+    btn.textContent = t("trash.openCloudWeb");
     btn.onclick = async () => {
       try {
         await apiFetch(`/api/mounts/${encodeURIComponent(m.config.id)}/open-web`, { method: "POST", body: "{}" });
       } catch (e) { toast(e.message); }
     };
-    row.append(lbl, btn);
+    head.append(lbl, btn);
+    row.append(head);
     box.append(row);
   }
 }
 
 async function openDriveFolder(mountId) {
+  const now = Date.now();
+  if (state.lastOpenId === mountId && now - state.lastOpenAt < 700) {
+    return;
+  }
+  state.lastOpenId = mountId;
+  state.lastOpenAt = now;
   try {
     await apiFetch(`/api/mounts/${encodeURIComponent(mountId)}/open`, { method: "POST", body: "{}" });
     el("drive-dropdown").classList.add("hidden");
@@ -747,8 +1335,32 @@ async function toggleMount(m) {
   } catch (e) { toast(e.message); }
 }
 
+async function moveMountOrder(m, direction) {
+  try {
+    await apiFetch(`/api/mounts/${encodeURIComponent(m.config.id)}/move`, {
+      method: "POST",
+      body: JSON.stringify({ direction, skipHidden: !state.showHidden }),
+    });
+    await refreshState();
+  } catch (e) { toast(e.message); }
+}
+
+async function toggleMountHidden(m) {
+  try {
+    const nextHidden = !m.config.hidden;
+    await apiFetch(`/api/mounts/${encodeURIComponent(m.config.id)}/visibility`, {
+      method: "POST",
+      body: JSON.stringify({ hidden: nextHidden }),
+    });
+    toast(nextHidden
+      ? t("msg.mountHidden", { letter: m.config.drive_letter })
+      : t("msg.mountShown", { letter: m.config.drive_letter }));
+    await refreshState();
+  } catch (e) { toast(e.message); }
+}
+
 async function removeMountWithConfirm(m) {
-  if (!confirm(`Gỡ ổ ${m.config.drive_letter} (${m.config.label}) khỏi máy này?\n\nDữ liệu trên OneDrive / SharePoint vẫn giữ nguyên an toàn.`)) {
+  if (!confirm(t("msg.confirmRemove", { letter: m.config.drive_letter, label: displayMountLabel(m) }))) {
     return;
   }
   try {
@@ -756,17 +1368,17 @@ async function removeMountWithConfirm(m) {
       method: "POST",
       body: JSON.stringify({ force: false, deleteRemote: true, clearCache: true }),
     });
-    toast(`Đã gỡ ổ ${m.config.drive_letter}`);
+    toast(t("msg.removedDrive", { letter: m.config.drive_letter }));
     state.discoveryByAccount = {};
     state.siteDrives = {};
     await refreshState();
   } catch (e) {
-    if (confirm(`${e.message}\n\nBạn có muốn ép gỡ ổ này ngay không?`)) {
+    if (confirm(t("msg.confirmForceRemove", { err: e.message }))) {
       await apiFetch(`/api/mounts/${encodeURIComponent(m.config.id)}/remove`, {
         method: "POST",
         body: JSON.stringify({ force: true, deleteRemote: true, clearCache: true }),
       });
-      toast(`Đã gỡ ổ ${m.config.drive_letter}`);
+      toast(t("msg.removedDrive", { letter: m.config.drive_letter }));
       state.discoveryByAccount = {};
       await refreshState();
     }
@@ -787,7 +1399,7 @@ async function startBrowserOAuth(accountId = "", remote = "") {
     if (!ch.browserOpened && ch.authorizeUrl) {
       window.open(ch.authorizeUrl, "_blank", "noopener,noreferrer");
     }
-    toast("Đã mở trình duyệt đăng nhập Microsoft...");
+    toast(t("oauth.openedToast"));
     await refreshState();
   } catch (e) {
     toast(e.message);
@@ -802,38 +1414,134 @@ async function loadAccountDiscovery(accountId, query = "", siteUrl = "") {
   const resp = await apiFetch(`/api/accounts/${encodeURIComponent(accountId)}/discover${qs ? "?" + qs : ""}`);
   const data = await resp.json();
   state.discoveryByAccount[accountId] = data;
-  renderCloudExplorer();
+  renderCloudExplorer(true);
+  return data;
+}
+
+function fillDriveLetterSelect(sel, freeList, currentLetter = "", excludeMountId = "") {
+  if (!sel) return;
+  const mounts = (state.latest && state.latest.mounts) || [];
+  const mountByLetter = {};
+  for (const m of mounts) {
+    if (excludeMountId && m.config.id === excludeMountId) continue;
+    const dl = (m.config.drive_letter || "").toUpperCase();
+    if (dl) mountByLetter[dl] = displayMountLabel(m);
+  }
+  const freeSet = new Set((freeList || []).map((x) => x.toUpperCase()));
+  const curNorm = (currentLetter || "").toUpperCase();
+  const prev = sel.value;
+
+  sel.replaceChildren();
+  let defaultPick = "";
+  for (let code = "D".charCodeAt(0); code <= "Z".charCodeAt(0); code++) {
+    const dl = String.fromCharCode(code) + ":";
+    const opt = document.createElement("option");
+    opt.value = dl;
+    if (curNorm && dl === curNorm) {
+      opt.textContent = t("letter.current", { dl });
+      defaultPick = dl;
+    } else if (mountByLetter[dl]) {
+      opt.textContent = t("letter.inUseCloud", { dl, label: mountByLetter[dl] });
+      opt.disabled = true;
+    } else if (freeSet.has(dl)) {
+      opt.textContent = t("letter.free", { dl });
+      if (!defaultPick) defaultPick = dl;
+    } else {
+      opt.textContent = t("letter.inUseWin", { dl });
+      opt.disabled = true;
+    }
+    sel.append(opt);
+  }
+
+  const preferred = curNorm || (prev && freeSet.has(prev) ? prev : "") || (freeList && freeList[0]) || defaultPick;
+  if (preferred) sel.value = preferred;
+}
+
+async function autoAttachDrive(acc, drive, rootFolderID, folderName, triggerBtn = null, switchToHome = true) {
+  const lockKey = `${acc.id}|${drive.id}|${rootFolderID || ""}`;
+  if (state.autoAttaching[lockKey]) return;
+  state.autoAttaching[lockKey] = true;
+  const origText = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = t("cloud.attaching");
+  }
+  const dName = localizeDriveName(drive.name || "Cloud Drive");
+  const label = folderName || (drive.siteName ? `${drive.siteName} - ${dName}` : dName);
+  try {
+    const resp = await apiFetch("/api/mounts/attach", {
+      method: "POST",
+      body: JSON.stringify({
+        accountId: acc.id,
+        label,
+        driveLetter: "",
+        driveId: drive.id,
+        driveType: drive.driveType,
+        rootFolderId: rootFolderID || "",
+        webUrl: drive.webUrl || "",
+        enabled: true,
+      }),
+    });
+    const out = await resp.json();
+    delete state.discoveryByAccount[acc.id];
+    state.siteDrives = {};
+    state.lastHomeKey = "";
+    state.lastCloudKey = "";
+    await refreshState();
+    if (switchToHome) switchView("home");
+    toast(t("msg.autoAttached", { letter: out.mount.config.drive_letter, label }));
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    delete state.autoAttaching[lockKey];
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origText;
+    }
+  }
 }
 
 async function openAttachModal(acc, drive, rootFolderID, folderName) {
-  state.attachContext = { acc, drive, rootFolderID };
-  const sourceBase = drive.siteName ? `${drive.siteName} — ${drive.name}` : drive.name;
-  el("attach-source-desc").textContent = folderName
-    ? `Nguồn: ${sourceBase} / ${folderName} (${acc.email || acc.displayName})`
-    : `Nguồn: ${sourceBase} (${acc.email || acc.displayName})`;
-  el("attach-label").value = folderName || (drive.siteName ? `${drive.siteName} - ${drive.name}` : drive.name);
-  el("attach-autostart").checked = true;
+  await autoAttachDrive(acc, drive, rootFolderID, folderName, null, true);
+}
 
-  const sel = el("attach-letter");
-  sel.replaceChildren();
+async function openLetterModal(m) {
+  state.letterContext = m;
+  el("letter-modal-desc").textContent = t("letterModal.desc", {
+    label: displayMountLabel(m),
+    letter: m.config.drive_letter,
+  });
+  const sel = el("letter-select");
+  const cachedLetters = (state.latest && state.latest.availableDrives) || [];
+  fillDriveLetterSelect(sel, cachedLetters, m.config.drive_letter, m.config.id);
+  el("letter-modal").classList.remove("hidden");
+
   try {
     const resp = await apiFetch("/api/drives/available");
     const data = await resp.json();
-    const list = data.drives || [];
-    for (const dl of list) {
-      const opt = document.createElement("option");
-      opt.value = dl;
-      opt.textContent = dl;
-      sel.append(opt);
-    }
+    fillDriveLetterSelect(sel, data.drives || [], m.config.drive_letter, m.config.id);
   } catch (e) {
     toast(e.message);
   }
-  el("attach-modal").classList.remove("hidden");
+}
+
+function openRenameModal(m) {
+  state.renameContext = m;
+  el("rename-modal-desc").textContent = t("renameModal.desc", {
+    letter: m.config.drive_letter,
+    label: displayMountLabel(m),
+  });
+  const inp = el("rename-input");
+  inp.value = displayMountLabel(m);
+  el("rename-modal").classList.remove("hidden");
+  setTimeout(() => {
+    inp.focus();
+    inp.select();
+  }, 20);
 }
 
 async function openFolderPicker(acc, drive) {
-  state.folderCtx = { acc, drive, stack: [{ id: "", name: drive.name || "Thư mục gốc" }] };
+  state.folderCtx = { acc, drive, stack: [{ id: "", name: localizeDriveName(drive.name) || t("folderModal.root") }] };
   el("folder-modal").classList.remove("hidden");
   await refreshFolderPicker();
 }
@@ -861,7 +1569,7 @@ async function refreshFolderPicker() {
   list.replaceChildren();
   const loading = document.createElement("p");
   loading.className = "muted";
-  loading.textContent = "Đang đọc thư mục...";
+  loading.textContent = t("folderModal.reading");
   list.append(loading);
 
   try {
@@ -872,7 +1580,7 @@ async function refreshFolderPicker() {
     if (folders.length === 0) {
       const p = document.createElement("p");
       p.className = "muted";
-      p.textContent = "Không có thư mục con nào bên trong.";
+      p.textContent = t("folderModal.empty");
       list.append(p);
       return;
     }
@@ -890,10 +1598,10 @@ async function refreshFolderPicker() {
       const mountBtn = document.createElement("button");
       mountBtn.type = "button";
       mountBtn.className = "btn small primary";
-      mountBtn.textContent = "Gắn thư mục này";
+      mountBtn.textContent = t("folderModal.mountThis");
       mountBtn.onclick = () => {
         el("folder-modal").classList.add("hidden");
-        openAttachModal(ctx.acc, ctx.drive, f.id, f.name);
+        autoAttachDrive(ctx.acc, ctx.drive, f.id, f.name, null, true);
       };
       row.append(left, mountBtn);
       list.append(row);
@@ -906,14 +1614,15 @@ async function refreshFolderPicker() {
 
 function syncAdvancedSelectors() {
   const mounts = (state.latest && state.latest.mounts) || [];
-  for (const selId of ["oauth-mount", "cfg-mount", "log-mount"]) {
+  for (const selId of ["cfg-mount", "log-mount"]) {
     const sel = el(selId);
+    if (!sel) continue;
     const prev = sel.value;
     sel.replaceChildren();
     for (const m of mounts) {
       const opt = document.createElement("option");
       opt.value = m.config.id;
-      opt.textContent = `${m.config.drive_letter} — ${m.config.label || m.config.remote}`;
+      opt.textContent = `${m.config.drive_letter} — ${displayMountLabel(m)}`;
       sel.append(opt);
     }
     if (prev && mounts.some((m) => m.config.id === prev)) sel.value = prev;
@@ -925,7 +1634,6 @@ async function loadConfigForm() {
   const data = await resp.json();
   state.cfg = data.config;
   state.supportedFlags = data.supportedFlags || {};
-  el("cfg-version").textContent = `v${state.cfg.version}`;
   fillMountForm();
 }
 
@@ -934,17 +1642,28 @@ function fillMountForm() {
   const id = el("cfg-mount").value || state.cfg.mounts[0].id;
   const mc = state.cfg.mounts.find((x) => x.id === id);
   if (!mc) return;
-  el("cfg-cache-size").value = mc.cache_max_size || "";
-  el("cfg-cache-age").value = mc.cache_max_age || "";
-  el("cfg-write-back").value = mc.write_back || "";
-  el("cfg-max-tries").value = String(mc.write_back_max_tries || 0);
-  el("cfg-tps").value = String(mc.tpslimit || 0);
-  el("cfg-tps-burst").value = String(mc.tpslimit_burst || 0);
+
+  el("cfg-lang").value = getLang();
+  el("cfg-label").value = mc.label || "";
+  const cachedLetters = (state.latest && state.latest.availableDrives) || [];
+  fillDriveLetterSelect(el("cfg-drive-letter"), cachedLetters, mc.drive_letter, mc.id);
+
+  const sizeSel = el("cfg-cache-size");
+  Array.from(sizeSel.options).forEach((o) => {
+    if (o.dataset.customOption === "1") o.remove();
+  });
+  const curSize = mc.cache_max_size || "20G";
+  if (!Array.from(sizeSel.options).some((o) => o.value === curSize)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = curSize;
+    customOpt.dataset.customOption = "1";
+    customOpt.textContent = t("settings.cacheCustom", { size: curSize });
+    sizeSel.append(customOpt);
+  }
+  sizeSel.value = curSize;
   el("cfg-enabled").checked = Boolean(mc.enabled);
   el("cfg-recycle").checked = Boolean(mc.recycle_bin);
   el("cfg-recycle").disabled = !state.supportedFlags["--vfs-recycle-bin"];
-  el("cfg-bom").checked = Boolean(mc.log_utf8_bom);
-  el("cfg-bom").disabled = !state.supportedFlags["--log-file-utf8-bom"];
 }
 
 function readMountFormIntoConfig() {
@@ -952,15 +1671,11 @@ function readMountFormIntoConfig() {
   const id = el("cfg-mount").value;
   const mc = copy.mounts.find((x) => x.id === id);
   if (!mc) return copy;
-  mc.cache_max_size = el("cfg-cache-size").value.trim();
-  mc.cache_max_age = el("cfg-cache-age").value.trim();
-  mc.write_back = el("cfg-write-back").value.trim();
-  mc.write_back_max_tries = Number(el("cfg-max-tries").value || 0);
-  mc.tpslimit = Number(el("cfg-tps").value || 0);
-  mc.tpslimit_burst = Number(el("cfg-tps-burst").value || 0);
+  const lbl = el("cfg-label").value.trim();
+  if (lbl) mc.label = lbl;
+  mc.cache_max_size = el("cfg-cache-size").value;
   mc.enabled = el("cfg-enabled").checked;
   mc.recycle_bin = el("cfg-recycle").checked;
-  mc.log_utf8_bom = el("cfg-bom").checked;
   mc.hard_delete = false;
   return copy;
 }
@@ -986,6 +1701,10 @@ async function claimPairingOnce() {
   state.sessionToken = data.sessionToken;
   state.csrfToken = data.csrfToken;
   saveSessionLocal();
+  if (disconnectPanelTimer) {
+    clearTimeout(disconnectPanelTimer);
+    disconnectPanelTimer = null;
+  }
   if (state.pairTimer) {
     clearInterval(state.pairTimer);
     state.pairTimer = null;
@@ -997,39 +1716,67 @@ async function claimPairingOnce() {
   return { ok: true };
 }
 
-async function beginAutoPairing() {
-  if (state.pairTimer) clearInterval(state.pairTimer);
-  const resp = await fetch("/api/session/start", { method: "POST" });
-  if (!resp.ok) throw new Error(await resp.text());
-  const data = await resp.json();
-  state.pairingId = data.pairingId;
-  el("pair-code").textContent = data.code;
-  el("btn-pair-claim").disabled = false;
-  el("pair-status").textContent = "Đã bật hộp thoại xác nhận ở System Tray — hãy bấm Yes để vào ngay.";
+let pairingPromise = null;
 
-  let attempts = 0;
-  state.pairTimer = setInterval(async () => {
-    attempts++;
-    if (attempts > 55) {
-      clearInterval(state.pairTimer);
-      state.pairTimer = null;
-      el("pair-status").textContent = "Mã xác nhận đã hết hạn 30 giây. Bấm 'Gửi lại yêu cầu ghép phiên' để lấy mã mới.";
-      return;
-    }
+async function beginAutoPairing() {
+  if (pairingPromise) return pairingPromise;
+  pairingPromise = (async () => {
     try {
-      const r = await claimPairingOnce();
-      if (!r.ok && r.status === 410) {
+      if (state.pairTimer) {
         clearInterval(state.pairTimer);
         state.pairTimer = null;
       }
-    } catch { /* wait next poll */ }
-  }, 600);
+      el("pair-heading").textContent = t("pair.opening");
+      el("pair-status").textContent = t("pair.connectingBg");
+      el("pair-retry-row").classList.add("hidden");
+
+      const resp = await fetch("/api/session/start", { method: "POST" });
+      if (!resp.ok) {
+        el("pair-retry-row").classList.remove("hidden");
+        throw new Error(await resp.text());
+      }
+      const data = await resp.json();
+      if (state.bootId && data.bootId && data.bootId !== state.bootId) {
+        window.location.reload();
+        return;
+      }
+      if (data.bootId) state.bootId = data.bootId;
+      state.pairingId = data.pairingId;
+      el("pair-code").textContent = data.code;
+
+      const immediate = await claimPairingOnce();
+      if (immediate.ok) return;
+
+      el("pair-retry-row").classList.remove("hidden");
+      el("btn-pair-claim").disabled = false;
+      let attempts = 0;
+      state.pairTimer = setInterval(async () => {
+        attempts++;
+        if (attempts > 30) {
+          clearInterval(state.pairTimer);
+          state.pairTimer = null;
+          el("pair-status").textContent = t("pair.retryHint");
+          return;
+        }
+        try {
+          const r = await claimPairingOnce();
+          if (!r.ok && r.status === 410) {
+            clearInterval(state.pairTimer);
+            state.pairTimer = null;
+          }
+        } catch { /* wait next poll */ }
+      }, 500);
+    } finally {
+      pairingPromise = null;
+    }
+  })();
+  return pairingPromise;
 }
 
 async function bootstrapAuth() {
   if (loadSessionLocal()) {
     try {
-      await refreshState();
+      await fetchAndApplyState({ skipDisconnect: true });
       el("pairing-panel").classList.add("hidden");
       el("app-shell").classList.remove("hidden");
       connectSSE();
@@ -1044,6 +1791,12 @@ async function bootstrapAuth() {
 }
 
 /* EVENT WIRING */
+applyStaticI18n();
+el("lang-select").value = getLang();
+el("cfg-lang").value = getLang();
+el("lang-select").onchange = (e) => switchLanguage(e.target.value);
+el("cfg-lang").onchange = (e) => switchLanguage(e.target.value);
+
 document.querySelectorAll(".nav-item").forEach((btn) => {
   btn.onclick = () => switchView(btn.dataset.view);
 });
@@ -1087,37 +1840,31 @@ el("btn-popover-add-account").onclick = () => {
 };
 el("btn-cloud-add-account").onclick = () => startBrowserOAuth();
 el("btn-empty-oauth").onclick = () => startBrowserOAuth();
-el("btn-quick-add-acc").onclick = () => {
-  switchView("cloud");
-  startBrowserOAuth();
-};
-el("btn-quick-attach").onclick = () => switchView("cloud");
-el("btn-quick-wintrash").onclick = async () => {
+el("btn-feed-all").onclick = () => switchView("activity");
+el("btn-open-wintrash").onclick = async () => {
   try { await apiFetch("/api/trash/open", { method: "POST", body: JSON.stringify({ target: "windows" }) }); } catch (e) { toast(e.message); }
 };
-el("btn-open-wintrash").onclick = el("btn-quick-wintrash").onclick;
-el("btn-quick-web").onclick = async () => {
+el("btn-pop-manage-web").onclick = async () => {
   const mounts = (state.latest && state.latest.mounts) || [];
   if (mounts.length === 0) {
-    toast("Chưa có ổ đĩa nào được gắn.");
+    toast(t("msg.noMountedDrive"));
     return;
   }
   try { await apiFetch(`/api/mounts/${encodeURIComponent(mounts[0].config.id)}/open-web`, { method: "POST", body: "{}" }); } catch (e) { toast(e.message); }
 };
-el("btn-pop-manage-web").onclick = el("btn-quick-web").onclick;
 
 el("btn-popover-disconnect").onclick = async () => {
   const accounts = (state.latest && state.latest.accounts) || [];
   const acc = accounts.find((a) => a.id === state.selectedAccountId) || accounts[0];
   if (!acc) return;
-  if (!confirm(`Ngắt kết nối tài khoản ${acc.email || acc.displayName}?\n\nCác ổ đĩa gắn từ tài khoản này sẽ được tháo khỏi máy (dữ liệu trên cloud vẫn giữ nguyên).`)) {
+  if (!confirm(t("msg.confirmDisconnect", { acc: acc.email || acc.displayName }))) {
     return;
   }
   el("account-popover").classList.add("hidden");
   try {
     await apiFetch(`/api/accounts/${encodeURIComponent(acc.id)}/disconnect`, { method: "POST", body: JSON.stringify({ force: false }) });
     delete state.discoveryByAccount[acc.id];
-    toast("Đã ngắt kết nối tài khoản.");
+    toast(t("msg.disconnected"));
     await refreshState();
   } catch (e) { toast(e.message); }
 };
@@ -1133,7 +1880,7 @@ el("btn-refresh-all").onclick = async () => {
     }
     state.discoveryByAccount = {};
     await refreshState();
-    toast("Đã làm mới trạng thái ổ đĩa & tài khoản.");
+    toast(t("msg.refreshedAll"));
   } catch (e) { toast(e.message); }
 };
 
@@ -1141,7 +1888,7 @@ el("btn-open-drive-menu").onclick = (e) => {
   e.stopPropagation();
   const mounts = ((state.latest && state.latest.mounts) || []).filter((m) => m.state !== "STOPPED");
   if (mounts.length === 0) {
-    toast("Chưa có ổ đĩa nào đang bật.");
+    toast(t("msg.noActiveDrive"));
     return;
   }
   if (mounts.length === 1) {
@@ -1153,7 +1900,7 @@ el("btn-open-drive-menu").onclick = (e) => {
   for (const m of mounts) {
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = `📁 ${m.config.drive_letter}\\ — ${m.config.label || m.config.remote}`;
+    b.textContent = `📁 ${m.config.drive_letter}\\ — ${displayMountLabel(m)}`;
     b.onclick = () => openDriveFolder(m.config.id);
     dd.append(b);
   }
@@ -1190,38 +1937,82 @@ el("btn-sp-resolve-url").onclick = () => {
 
 el("btn-attach-close").onclick = () => el("attach-modal").classList.add("hidden");
 el("btn-attach-cancel").onclick = () => el("attach-modal").classList.add("hidden");
-el("btn-attach-confirm").onclick = async () => {
-  const ctx = state.attachContext;
-  if (!ctx) return;
-  const btn = el("btn-attach-confirm");
+el("btn-attach-confirm").onclick = () => el("attach-modal").classList.add("hidden");
+
+el("btn-letter-close").onclick = () => el("letter-modal").classList.add("hidden");
+el("btn-letter-cancel").onclick = () => el("letter-modal").classList.add("hidden");
+el("btn-letter-confirm").onclick = async () => {
+  const m = state.letterContext;
+  if (!m) return;
+  const newLetter = el("letter-select").value;
+  if (!newLetter || newLetter === m.config.drive_letter) {
+    el("letter-modal").classList.add("hidden");
+    return;
+  }
+  const btn = el("btn-letter-confirm");
   btn.disabled = true;
-  btn.textContent = "Đang gắn ổ...";
+  btn.textContent = t("letterModal.applying");
   try {
-    const resp = await apiFetch("/api/mounts/attach", {
+    await apiFetch(`/api/mounts/${encodeURIComponent(m.config.id)}/change-letter`, {
       method: "POST",
-      body: JSON.stringify({
-        accountId: ctx.acc.id,
-        label: el("attach-label").value.trim(),
-        driveLetter: el("attach-letter").value,
-        driveId: ctx.drive.id,
-        driveType: ctx.drive.driveType,
-        rootFolderId: ctx.rootFolderID || "",
-        webUrl: ctx.drive.webUrl || "",
-        enabled: el("attach-autostart").checked,
-      }),
+      body: JSON.stringify({ driveLetter: newLetter, force: false }),
     });
-    const out = await resp.json();
-    el("attach-modal").classList.add("hidden");
-    delete state.discoveryByAccount[ctx.acc.id];
-    state.siteDrives = {};
+    el("letter-modal").classList.add("hidden");
     await refreshState();
-    switchView("home");
-    toast(`Đã gắn ổ ${out.mount.config.drive_letter}\\ thành công!`);
+    toast(t("letterModal.changedToast", { letter: newLetter }));
+  } catch (e) {
+    if (confirm(t("letterModal.confirmForce", { err: e.message }))) {
+      try {
+        await apiFetch(`/api/mounts/${encodeURIComponent(m.config.id)}/change-letter`, {
+          method: "POST",
+          body: JSON.stringify({ driveLetter: newLetter, force: true }),
+        });
+        el("letter-modal").classList.add("hidden");
+        await refreshState();
+        toast(t("letterModal.changedToast", { letter: newLetter }));
+      } catch (e2) { toast(e2.message); }
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("letterModal.apply");
+  }
+};
+
+async function submitRenameModal() {
+  const m = state.renameContext;
+  if (!m) return;
+  const newLabel = el("rename-input").value.trim();
+  if (!newLabel) {
+    toast(t("renameModal.emptyErr"));
+    return;
+  }
+  const btn = el("btn-rename-confirm");
+  btn.disabled = true;
+  btn.textContent = t("renameModal.saving");
+  try {
+    await apiFetch(`/api/mounts/${encodeURIComponent(m.config.id)}/rename`, {
+      method: "POST",
+      body: JSON.stringify({ label: newLabel }),
+    });
+    el("rename-modal").classList.add("hidden");
+    await refreshState();
+    toast(t("renameModal.savedToast", { label: newLabel }));
   } catch (e) {
     toast(e.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Gắn ổ đĩa ngay";
+    btn.textContent = t("renameModal.save");
+  }
+}
+el("btn-rename-close").onclick = () => el("rename-modal").classList.add("hidden");
+el("btn-rename-cancel").onclick = () => el("rename-modal").classList.add("hidden");
+el("btn-rename-confirm").onclick = submitRenameModal;
+el("rename-input").onkeydown = (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    submitRenameModal();
+  } else if (ev.key === "Escape") {
+    el("rename-modal").classList.add("hidden");
   }
 };
 
@@ -1232,7 +2023,7 @@ el("btn-folder-mount-cur").onclick = () => {
   if (!ctx) return;
   const cur = ctx.stack[ctx.stack.length - 1];
   el("folder-modal").classList.add("hidden");
-  openAttachModal(ctx.acc, ctx.drive, cur.id, ctx.stack.length > 1 ? cur.name : "");
+  autoAttachDrive(ctx.acc, ctx.drive, cur.id, ctx.stack.length > 1 ? cur.name : "", null, true);
 };
 
 function openSettingsModal() {
@@ -1240,7 +2031,6 @@ function openSettingsModal() {
   if (state.sessionToken) loadConfigForm().catch(() => {});
 }
 el("btn-open-settings").onclick = openSettingsModal;
-el("btn-quick-settings").onclick = openSettingsModal;
 el("btn-settings-close").onclick = () => el("settings-modal").classList.add("hidden");
 
 el("btn-pair-start").onclick = () => beginAutoPairing().catch((e) => toast(e.message));
@@ -1254,7 +2044,7 @@ el("btn-pair-claim").onclick = async () => {
 el("btn-quit").onclick = async () => {
   try {
     await apiFetch("/api/app/quit", { method: "POST", body: JSON.stringify({ force: false }) });
-    toast("Đang thoát êm toàn bộ ổ đĩa...");
+    toast(t("msg.quitting"));
   } catch (e) { toast(e.message); }
 };
 
@@ -1267,49 +2057,20 @@ el("btn-retry-all").onclick = async () => {
         body: JSON.stringify({ processSeq: m.processSeq }),
       });
       const r = await resp.json();
-      toast(`${m.config.drive_letter}: thử lại ${r.retried}, bỏ qua ${r.skipped}`);
+      toast(t("activity.retryAllToast", { letter: m.config.drive_letter, retried: r.retried, skipped: r.skipped }));
     } catch (e) { toast(e.message); }
   }
   await refreshState();
 };
 
-el("btn-pkce-start").onclick = async () => {
-  try {
-    const resp = await apiFetch("/api/oauth/login/start", {
-      method: "POST",
-      body: JSON.stringify({
-        mode: "pkce",
-        remote: el("oauth-mount").value,
-        clientId: el("oauth-client-id").value.trim(),
-        minimalScopes: el("oauth-minimal").checked,
-      }),
-    });
-    const data = await resp.json();
-    const box = el("pkce-result");
-    box.replaceChildren();
-    const a = document.createElement("a");
-    a.href = data.authorizeUrl;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    a.textContent = "Mở trang đăng nhập Microsoft (PKCE S256)";
-    box.append(a);
-  } catch (e) { toast(e.message); }
-};
-
 el("cfg-mount").onchange = fillMountForm;
-el("btn-cfg-dryrun").onclick = async () => {
-  try {
-    const updated = readMountFormIntoConfig();
-    const resp = await apiFetch("/api/config", {
-      method: "PUT",
-      body: JSON.stringify({ expectedVersion: state.cfg.version, config: updated, dryRun: true }),
-    });
-    const data = await resp.json();
-    el("cfg-preview").textContent = JSON.stringify(data.args, null, 2);
-  } catch (e) { toast(e.message); }
-};
 el("btn-cfg-save").onclick = async () => {
   try {
+    const id = el("cfg-mount").value;
+    const prevMC = (state.cfg && state.cfg.mounts.find((x) => x.id === id)) || null;
+    const prevLetter = prevMC ? prevMC.drive_letter : "";
+    const wantedLetter = el("cfg-drive-letter").value;
+
     const updated = readMountFormIntoConfig();
     const resp = await apiFetch("/api/config", {
       method: "PUT",
@@ -1317,16 +2078,26 @@ el("btn-cfg-save").onclick = async () => {
     });
     const data = await resp.json();
     state.cfg = data.config;
-    el("cfg-version").textContent = `v${state.cfg.version}`;
-    toast("Đã lưu cấu hình an toàn.");
+
+    if (wantedLetter && prevLetter && wantedLetter !== prevLetter) {
+      await apiFetch(`/api/mounts/${encodeURIComponent(id)}/change-letter`, {
+        method: "POST",
+        body: JSON.stringify({ driveLetter: wantedLetter, force: false }),
+      });
+      await loadConfigForm();
+    }
+    await refreshState();
+    toast(t("settings.savedToast"));
   } catch (e) { toast(e.message); }
 };
 el("btn-bench-refresh").onclick = async () => {
   try {
     const id = el("cfg-mount").value;
-    const resp = await apiFetch(`/api/mounts/${encodeURIComponent(id)}/bench-delta`, { method: "POST", body: "{}" });
-    const data = await resp.json();
-    el("cfg-preview").textContent = `Bench vfs/refresh (${data.mountId}, delta=${data.deltaFlag}): ${data.elapsedMs} ms | Dirs: ${data.beforeDirs}->${data.afterDirs}, Files: ${data.beforeFiles}->${data.afterFiles}`;
+    await apiFetch(`/api/mounts/${encodeURIComponent(id)}/refresh`, {
+      method: "POST",
+      body: JSON.stringify({ dir: "", recursive: false }),
+    });
+    toast(t("settings.refreshedToast"));
   } catch (e) { toast(e.message); }
 };
 el("btn-log-load").onclick = async () => {
@@ -1338,7 +2109,7 @@ el("btn-log-load").onclick = async () => {
     });
     const resp = await apiFetch(`/api/logs?${params.toString()}`);
     const data = await resp.json();
-    el("log-lines").textContent = (data.lines || []).join("\n") || "(Không có dòng khớp)";
+    el("log-lines").textContent = (data.lines || []).join("\n") || t("settings.logEmpty");
   } catch (e) { toast(e.message); }
 };
 el("btn-log-zip").onclick = async () => {
@@ -1348,7 +2119,7 @@ el("btn-log-zip").onclick = async () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "rclone-winmgr-diagnostics.zip";
+    a.download = "cloud-drive-support.zip";
     a.click();
     URL.revokeObjectURL(url);
   } catch (e) { toast(e.message); }
