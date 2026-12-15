@@ -94,6 +94,13 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 
 	vfsStats, err := rc.VFSStats(checkCtx)
 	if err != nil {
+		// Wait cleanly in StateStarting while the backend finishes initializing and registers its VFS.
+		if strings.Contains(strings.ToLower(err.Error()), "no vfs active") {
+			res.RCReachable = true
+			res.LatencyMS = time.Since(start).Milliseconds()
+			res.State = StateStarting
+			return res
+		}
 		// When vfs/stats stalls on a remote SharePoint directory walk, fall back to core/stats + root stat
 		// so responsive mounts do not flash false RC-unavailable errors.
 		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {

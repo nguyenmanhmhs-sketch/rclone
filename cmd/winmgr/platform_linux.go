@@ -1,0 +1,273 @@
+//go:build linux
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"unicode"
+)
+
+func defaultConfigDir() string {
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "rclone-cloud-drive")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "rclone-cloud-drive")
+	}
+	return "."
+}
+
+func defaultRclonePath() string {
+	if exe, err := os.Executable(); err == nil {
+		candidate := filepath.Join(filepath.Dir(exe), "rclone")
+		if st, stErr := os.Stat(candidate); stErr == nil && !st.IsDir() {
+			return candidate
+		}
+	}
+	if st, err := os.Stat("/usr/lib/rclone-cloud-drive/rclone"); err == nil && !st.IsDir() {
+		return "/usr/lib/rclone-cloud-drive/rclone"
+	}
+	return "rclone"
+}
+
+func mountOpenPath(driveTarget string) string {
+	return filepath.Clean(strings.TrimSpace(driveTarget))
+}
+
+func prepareMountPoint(mountTarget, label string) error {
+	cleaned := filepath.Clean(strings.TrimSpace(mountTarget))
+	if cleaned == "" || cleaned == "." || cleaned == "/" {
+		return errors.New("thư mục gắn ổ không hợp lệ")
+	}
+	if err := os.MkdirAll(cleaned, 0755); err != nil {
+		return fmt.Errorf("không tạo được thư mục %s: %w", cleaned, err)
+	}
+	ensureGTKBookmark(cleaned, label)
+	return nil
+}
+
+func cleanupMountPoint(mountTarget string) {
+	cleaned := filepath.Clean(strings.TrimSpace(mountTarget))
+	if cleaned == "" || cleaned == "." || cleaned == "/" {
+		return
+	}
+	for _, bin := range []string{"fusermount3", "fusermount"} {
+		if p, err := exec.LookPath(bin); err == nil {
+			_ = exec.Command(p, "-u", "-z", cleaned).Run()
+			return
+		}
+	}
+}
+
+func sanitizeLinuxFolderName(label string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.TrimSpace(label) {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			b.WriteRune(r)
+			lastDash = false
+		case r == '-' || r == '_' || r == ' ':
+			if !lastDash && b.Len() > 0 {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "Drive"
+	}
+	return out
+}
+
+func nextDefaultMountTarget(label string, _ []string, usedTargets map[string]bool) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		home = os.TempDir()
+	}
+	baseRoot := filepath.Join(home, "CloudDrive")
+	slug := sanitizeLinuxFolderName(label)
+	candidate := filepath.Join(baseRoot, slug)
+	for i := 2; usedTargets[strings.ToLower(candidate)]; i++ {
+		candidate = filepath.Join(baseRoot, fmt.Sprintf("%s-%d", slug, i))
+	}
+	return candidate, nil
+}
+
+func validateMountTargetOS(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return "", false
+	}
+	dl := strings.ToUpper(trimmed)
+	if driveLetterRe.MatchString(dl) {
+		return dl, true
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		cleaned := filepath.Clean(trimmed)
+		if cleaned != "/" && cleaned != "." {
+			return cleaned, true
+		}
+	}
+	return "", false
+}
+
+// ensureGTKBookmark adds the mounted Linux folder to Nemo/Nautilus sidebar bookmarks.
+func ensureGTKBookmark(mountPath, label string) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	bmDir := filepath.Join(home, ".config", "gtk-3.0")
+	_ = os.MkdirAll(bmDir, 0700)
+	bmPath := filepath.Join(bmDir, "bookmarks")
+
+	uri := (&url.URL{Scheme: "file", Path: mountPath}).String()
+	display := strings.TrimSpace(label)
+	line := uri
+	if display != "" {
+		line = uri + " " + strings.ReplaceAll(display, "\n", " ")
+	}
+
+	raw, _ := os.ReadFile(bmPath)
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	for _, existing := range lines {
+		if strings.HasPrefix(strings.TrimSpace(existing), uri) {
+			return
+		}
+	}
+	var out []string
+	for _, l := range lines {
+		if strings.TrimSpace(l) != "" {
+			out = append(out, l)
+		}
+	}
+	out = append(out, line)
+	_ = os.WriteFile(bmPath, []byte(strings.Join(out, "\n")+"\n"), 0600)
+}
+
+func linuxWakeSocketPath() string {
+	return filepath.Join(defaultConfigDir(), "wake.sock")
+}
+
+// AcquireSingleInstanceMutex locks ~/.config/rclone-cloud-drive/app.lock on Linux.
+// If another instance is already running, it signals it to raise the UI window.
+func AcquireSingleInstanceMutex() (uintptr, bool, error) {
+	dir := defaultConfigDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return 0, false, err
+	}
+	lockPath := filepath.Join(dir, "app.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return 0, false, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if conn, dErr := net.Dial("unix", linuxWakeSocketPath()); dErr == nil {
+			_, _ = conn.Write([]byte("OPEN_UI\n"))
+			_ = conn.Close()
+		}
+		return 0, false, nil
+	}
+	return uintptr(f.Fd()), true, nil
+}
+
+// TrayHost runs the Linux single-instance wake-socket listener so desktop icon clicks raise the UI.
+type TrayHost struct {
+	mgr        *Manager
+	sec        *SecurityManager
+	listenAddr string
+	onQuit     func()
+
+	mu         sync.Mutex
+	ln         net.Listener
+	quitCh     chan struct{}
+	LastPairID string
+	LastCode   string
+}
+
+// NewTrayHost constructs a lightweight desktop activation host on Linux.
+func NewTrayHost(mgr *Manager, sec *SecurityManager, listenAddr string, onQuit func()) *TrayHost {
+	return &TrayHost{
+		mgr:        mgr,
+		sec:        sec,
+		listenAddr: listenAddr,
+		onQuit:     onQuit,
+		quitCh:     make(chan struct{}),
+	}
+}
+
+// RequestPairingApproval auto-approves local browser session pairing.
+func (th *TrayHost) RequestPairingApproval(pairingID, code string) {
+	th.mu.Lock()
+	th.LastPairID = pairingID
+	th.LastCode = code
+	th.mu.Unlock()
+	if th.sec != nil && pairingID != "" {
+		_ = th.sec.ApprovePairing(pairingID)
+	}
+}
+
+// Refresh is a no-op on Linux headless wake host.
+func (th *TrayHost) Refresh() {}
+
+// Close shuts down the wake socket and unblocks Run.
+func (th *TrayHost) Close() {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if th.ln != nil {
+		_ = th.ln.Close()
+		th.ln = nil
+	}
+	select {
+	case <-th.quitCh:
+	default:
+		close(th.quitCh)
+	}
+}
+
+// Run serves local OPEN_UI requests over wake.sock until Close is called.
+func (th *TrayHost) Run() error {
+	sock := linuxWakeSocketPath()
+	_ = os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		<-th.quitCh
+		return nil
+	}
+	_ = os.Chmod(sock, 0600)
+
+	th.mu.Lock()
+	th.ln = ln
+	th.mu.Unlock()
+
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sock)
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-th.quitCh:
+				return nil
+			default:
+				return nil
+			}
+		}
+		_ = conn.Close()
+		_ = LaunchDashboardWindow(th.listenAddr)
+	}
+}

@@ -22,6 +22,8 @@ const state = {
   avatarUrls: {},
   searchQuery: "",
   showHidden: false,
+  showHiddenSharePoint: false,
+  hiddenSharePoint: loadHiddenSharePoint(),
   bootId: "",
   lastOpenAt: 0,
   lastOpenId: "",
@@ -33,7 +35,38 @@ const state = {
 };
 
 const STORAGE_KEY = "winmgr_session_v1";
+const STORAGE_HIDDEN_SP_KEY = "winmgr_hidden_sp_v1";
 const el = (id) => document.getElementById(id);
+
+function loadHiddenSharePoint() {
+  try {
+    const raw = localStorage.getItem(STORAGE_HIDDEN_SP_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function isSharePointHidden(key) {
+  return Boolean(state.hiddenSharePoint && state.hiddenSharePoint[key]);
+}
+
+function toggleSharePointHidden(key, label) {
+  const next = { ...(state.hiddenSharePoint || {}) };
+  const willHide = !next[key];
+  if (willHide) {
+    next[key] = true;
+  } else {
+    delete next[key];
+  }
+  state.hiddenSharePoint = next;
+  try {
+    localStorage.setItem(STORAGE_HIDDEN_SP_KEY, JSON.stringify(next));
+  } catch { /* ignore */ }
+  renderCloudExplorer(true);
+  toast(t(willHide ? "cloud.spItemHiddenToast" : "cloud.spItemShownToast", { name: label || key }));
+}
 
 window.addEventListener("unhandledrejection", (ev) => {
   if (ev.reason) {
@@ -215,6 +248,16 @@ function displayMountLabel(m) {
   return localizeDriveName(raw);
 }
 
+function mountShortBadge(m) {
+  const dl = (m && m.config && m.config.drive_letter) || "";
+  if (dl.startsWith("/")) return "📁";
+  return dl;
+}
+
+function isLinuxHost() {
+  return !!(state.latest && state.latest.os === "linux");
+}
+
 function switchLanguage(lang) {
   const normalized = setLang(lang);
   el("lang-select").value = normalized;
@@ -342,6 +385,7 @@ function renderAll() {
   renderTopStatus();
   renderAccountChrome();
   renderOAuthBanner();
+  renderUpdateUI();
   renderHome();
   renderCloudExplorer();
   renderQueue();
@@ -409,6 +453,7 @@ function renderAccountChrome() {
     el("pop-greeting").textContent = t("pop.greetingUser", { name: activeAcc.displayName || "User" });
     el("pop-email").textContent = activeAcc.email || t("pop.emailFallback");
     el("btn-popover-disconnect").disabled = false;
+    el("btn-popover-disconnect").classList.remove("hidden");
     if (activeAcc.quota && activeAcc.quota.total > 0) {
       el("pop-quota-card").classList.remove("hidden");
       el("pop-quota-text").textContent = t("pop.quotaUsed", {
@@ -424,6 +469,7 @@ function renderAccountChrome() {
     el("pop-greeting").textContent = t("pop.greetingEmpty");
     el("pop-email").textContent = t("pop.emailEmpty");
     el("btn-popover-disconnect").disabled = true;
+    el("btn-popover-disconnect").classList.add("hidden");
     el("pop-quota-card").classList.add("hidden");
   }
 
@@ -460,6 +506,37 @@ function renderAccountChrome() {
       }
       switchView("cloud");
       loadAccountDiscovery(acc.id).catch((e) => toast(e.message));
+    };
+    list.append(row);
+  }
+
+  const mounts = (state.latest && state.latest.mounts) || [];
+  for (const m of mounts) {
+    if ((m.config.provider || "").toLowerCase() !== "mega") continue;
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "pop-acc-item";
+    const av = document.createElement("span");
+    av.className = "avatar-circle small mega";
+    av.textContent = "M";
+
+    const meta = document.createElement("div");
+    meta.className = "pop-acc-meta";
+    const strong = document.createElement("strong");
+    strong.textContent = displayMountLabel(m);
+    const sub = document.createElement("span");
+    sub.textContent = `${m.config.account_email || "MEGA.nz"} · ${m.config.drive_letter}`;
+    meta.append(strong, sub);
+
+    const st = badgeForMountState(m);
+    const pill = document.createElement("span");
+    pill.className = `status-pill ${st.cls}`;
+    pill.textContent = t("cloud.megaBadge");
+
+    row.append(av, meta, pill);
+    row.onclick = () => {
+      el("account-popover").classList.add("hidden");
+      switchView("cloud");
     };
     list.append(row);
   }
@@ -556,6 +633,7 @@ function renderHome() {
       m.config.id,
       m.config.drive_letter,
       m.config.label,
+      m.config.provider || "",
       !!m.config.hidden,
       m.config.account_email,
       m.state,
@@ -598,11 +676,17 @@ function renderHome() {
       info.className = "drive-info";
       const letter = document.createElement("span");
       letter.className = "drive-letter";
-      letter.textContent = m.config.drive_letter;
+      letter.textContent = mountShortBadge(m);
       const meta = document.createElement("div");
       meta.className = "drive-meta";
       const strong = document.createElement("strong");
       strong.textContent = displayMountLabel(m);
+      if (m.config.provider === "mega") {
+        const prov = document.createElement("span");
+        prov.className = "provider-badge mega";
+        prov.textContent = t("cloud.megaBadge");
+        strong.append(prov);
+      }
       const sub = document.createElement("small");
       const usedBytes = m.vfsStats && m.vfsStats.diskCache ? m.vfsStats.diskCache.bytesUsed : 0;
       const linkedAcc = accounts.find((a) => (a.mountIds || []).includes(m.config.id));
@@ -666,7 +750,7 @@ function renderHome() {
       const btnOpen = document.createElement("button");
       btnOpen.type = "button";
       btnOpen.className = "btn small";
-      btnOpen.textContent = t("btn.openDrive", { letter: m.config.drive_letter });
+      btnOpen.textContent = t("btn.openDrive", { letter: mountShortBadge(m) });
       btnOpen.disabled = m.state === "STOPPED";
       btnOpen.onclick = () => openDriveFolder(m.config.id);
 
@@ -689,6 +773,7 @@ function renderHome() {
       btnLetter.title = t("btn.changeLetterTitle");
       btnLetter.textContent = t("btn.changeLetter");
       btnLetter.onclick = () => openLetterModal(m);
+      if (isLinuxHost()) btnLetter.classList.add("hidden");
 
       const btnRemove = document.createElement("button");
       btnRemove.type = "button";
@@ -989,7 +1074,7 @@ function renderCloudExplorer(force = false) {
     activeAccId,
     q,
     acc: accounts.map((a) => [a.id, a.displayName, a.email, a.status, a.mountIds]),
-    mounts: mounts.map((m) => [m.config.id, m.config.drive_letter, m.state]),
+    mounts: mounts.map((m) => [m.config.id, m.config.drive_letter, m.config.label, m.config.provider || "", m.state, m.quota ? m.quota.used : -1]),
     discLoaded: Boolean(disc),
     myCount: disc && disc.myDrives ? disc.myDrives.length : 0,
     siteCount: disc && disc.sites ? disc.sites.length : 0,
@@ -997,6 +1082,8 @@ function renderCloudExplorer(force = false) {
     siteDrivesKeys: Object.keys(state.siteDrives).sort().map((k) => [k, (state.siteDrives[k] || []).length]),
     loadingKeys: Object.keys(state.loadingSites).filter((k) => state.loadingSites[k]).sort(),
     errKeys: Object.entries(state.siteDriveErrors).sort(),
+    showHiddenSP: state.showHiddenSharePoint,
+    hiddenSPKeys: Object.keys(state.hiddenSharePoint || {}).sort(),
   });
   if (!force && cloudKey === state.lastCloudKey) {
     return;
@@ -1014,8 +1101,10 @@ function renderCloudExplorer(force = false) {
   if (state.selectedAccountId) sel.value = state.selectedAccountId;
 
   const hasAccounts = accounts.length > 0;
+  el("cloud-account-select").classList.toggle("hidden", !hasAccounts);
   el("cloud-empty-state").classList.toggle("hidden", hasAccounts);
   el("cloud-explorer").classList.toggle("hidden", !hasAccounts);
+  renderMegaCloudSection(mounts, q);
   if (!hasAccounts) return;
 
   const acc = accounts.find((a) => a.id === sel.value) || accounts[0];
@@ -1058,23 +1147,114 @@ function renderCloudExplorer(force = false) {
   if (accDisc.resolvedSite) {
     sitesList.append(buildSiteCard(acc, accDisc.resolvedSite, accDisc.resolvedDrives || []));
   }
-  const sites = (accDisc.sites || []).filter((s) => !q || (s.displayName || s.name || "").toLowerCase().includes(q));
-  if (sites.length === 0 && !accDisc.resolvedSite) {
+  const allSites = (accDisc.sites || []).filter((s) => !q || (s.displayName || s.name || "").toLowerCase().includes(q));
+  const hiddenSitesCount = allSites.filter((s) => isSharePointHidden(`site:${s.id}`)).length;
+  const visibleSites = allSites.filter((s) => q || state.showHiddenSharePoint || !isSharePointHidden(`site:${s.id}`));
+
+  if (visibleSites.length === 0 && !accDisc.resolvedSite) {
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = t("cloud.spEmpty");
+    p.textContent = hiddenSitesCount > 0 ? t("cloud.spAllHidden", { count: hiddenSitesCount }) : t("cloud.spEmpty");
     sitesList.append(p);
   } else {
-    for (const s of sites) {
+    for (const s of visibleSites) {
       sitesList.append(buildSiteCard(acc, s, state.siteDrives[`${acc.id}|${s.id}`] || null));
     }
+  }
+
+  if (!q && hiddenSitesCount > 0) {
+    const hBar = document.createElement("div");
+    hBar.className = "hidden-drives-bar";
+    const hBtn = document.createElement("button");
+    hBtn.type = "button";
+    hBtn.className = "link-btn";
+    hBtn.textContent = state.showHiddenSharePoint
+      ? t("cloud.spHiddenToggleHide", { count: hiddenSitesCount })
+      : t("cloud.spHiddenToggleShow", { count: hiddenSitesCount });
+    hBtn.onclick = () => {
+      state.showHiddenSharePoint = !state.showHiddenSharePoint;
+      renderCloudExplorer(true);
+    };
+    hBar.append(hBtn);
+    sitesList.append(hBar);
   }
 }
 renderCloudExplorer._loading = {};
 
+function renderMegaCloudSection(mounts, q) {
+  const card = el("cloud-mega-card");
+  const list = el("cloud-mega-list");
+  if (!card || !list) return;
+  const megaMounts = (mounts || []).filter((m) => {
+    if ((m.config.provider || "").toLowerCase() !== "mega") return false;
+    if (!q) return true;
+    return [m.config.drive_letter, displayMountLabel(m), m.config.account_email].some(
+      (s) => s && s.toLowerCase().includes(q)
+    );
+  });
+  card.classList.toggle("hidden", megaMounts.length === 0);
+  list.replaceChildren();
+  for (const m of megaMounts) {
+    const row = document.createElement("div");
+    row.className = "lib-row";
+    if (m.state !== "STOPPED") {
+      row.classList.add("clickable-drive");
+      row.title = t("home.dblClickHint", { letter: m.config.drive_letter });
+      row.ondblclick = (ev) => {
+        if (ev.target.closest("button, a, input, select")) return;
+        openDriveFolder(m.config.id);
+      };
+    }
+
+    const left = document.createElement("div");
+    left.className = "drive-meta";
+    const strong = document.createElement("strong");
+    strong.textContent = displayMountLabel(m);
+    const prov = document.createElement("span");
+    prov.className = "provider-badge mega";
+    prov.textContent = t("cloud.megaBadge");
+    strong.append(prov);
+    const small = document.createElement("small");
+    const qText = m.quota && m.quota.total > 0
+      ? t("cloud.quotaUsed", { used: formatBytes(m.quota.used), total: formatBytes(m.quota.total) })
+      : t("cloud.quotaUnknown");
+    small.textContent = `${qText}${m.config.account_email || ""}`;
+    left.append(strong, small);
+
+    const right = document.createElement("div");
+    right.className = "row-gap";
+    const st = badgeForMountState(m);
+    const pill = document.createElement("span");
+    pill.className = `status-pill ${st.cls}`;
+    pill.textContent = `${mountShortBadge(m)} · ${st.text}`;
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn small";
+    openBtn.textContent = t("btn.openDrive", { letter: mountShortBadge(m) });
+    openBtn.disabled = m.state === "STOPPED";
+    openBtn.onclick = () => openDriveFolder(m.config.id);
+    const letterBtn = document.createElement("button");
+    letterBtn.type = "button";
+    letterBtn.className = "btn small";
+    letterBtn.textContent = t("btn.changeLetter");
+    letterBtn.onclick = () => openLetterModal(m);
+    if (isLinuxHost()) letterBtn.classList.add("hidden");
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn small danger";
+    removeBtn.textContent = t("btn.removeMount");
+    removeBtn.onclick = () => removeMountWithConfirm(m);
+    right.append(pill, openBtn, letterBtn, removeBtn);
+
+    row.append(left, right);
+    list.append(row);
+  }
+}
+
 function buildDriveCatalogRow(acc, drive, fallbackLabel) {
   const row = document.createElement("div");
-  row.className = "lib-row";
+  const libHidden = drive.driveType === "documentLibrary" && isSharePointHidden(`lib:${drive.id}`);
+  row.className = "lib-row" + (libHidden ? " is-hidden" : "");
 
   const left = document.createElement("div");
   left.className = "drive-meta";
@@ -1130,20 +1310,32 @@ function buildDriveCatalogRow(acc, drive, fallbackLabel) {
   folderBtn.onclick = () => openFolderPicker(acc, drive);
   right.append(folderBtn);
 
+  if (drive.driveType === "documentLibrary" && !drive.mountedDrive) {
+    const hideLibBtn = document.createElement("button");
+    hideLibBtn.type = "button";
+    hideLibBtn.className = "btn small";
+    hideLibBtn.textContent = libHidden ? t("cloud.unhideItem") : t("cloud.hideItem");
+    hideLibBtn.title = libHidden ? t("cloud.unhideItemTitle") : t("cloud.hideItemTitle");
+    hideLibBtn.onclick = () => toggleSharePointHidden(`lib:${drive.id}`, dName);
+    right.append(hideLibBtn);
+  }
+
   row.append(left, right);
   return row;
 }
 
 function buildSiteCard(acc, site, preloadedDrives) {
   const card = document.createElement("div");
-  card.className = "site-card";
+  const siteHidden = isSharePointHidden(`site:${site.id}`);
+  card.className = "site-card" + (siteHidden ? " is-hidden" : "");
 
   const top = document.createElement("div");
   top.className = "row-between wrap";
   const info = document.createElement("div");
   info.className = "drive-meta";
   const title = document.createElement("strong");
-  title.textContent = `${site.followed ? "★ " : ""}${site.displayName || site.name}`;
+  const siteTitle = site.displayName || site.name || "";
+  title.textContent = `${site.followed ? "★ " : ""}${siteTitle}`;
   const urlSub = document.createElement("small");
   urlSub.textContent = site.webUrl || site.description || "";
   info.append(title, urlSub);
@@ -1152,12 +1344,24 @@ function buildSiteCard(acc, site, preloadedDrives) {
   const isLoading = Boolean(state.loadingSites[key]);
   const loadErr = state.siteDriveErrors[key] || "";
 
+  const btnGroup = document.createElement("div");
+  btnGroup.className = "row-gap";
+
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "btn small";
   btn.disabled = isLoading;
   btn.textContent = isLoading ? t("cloud.loading") : (preloadedDrives ? t("cloud.collapseLibs") : t("cloud.viewLibs"));
-  top.append(info, btn);
+
+  const hideBtn = document.createElement("button");
+  hideBtn.type = "button";
+  hideBtn.className = "btn small";
+  hideBtn.textContent = siteHidden ? t("cloud.unhideItem") : t("cloud.hideItem");
+  hideBtn.title = siteHidden ? t("cloud.unhideItemTitle") : t("cloud.hideItemTitle");
+  hideBtn.onclick = () => toggleSharePointHidden(`site:${site.id}`, siteTitle);
+
+  btnGroup.append(btn, hideBtn);
+  top.append(info, btnGroup);
   card.append(top);
 
   if (loadErr) {
@@ -1170,15 +1374,38 @@ function buildSiteCard(acc, site, preloadedDrives) {
   const libsBox = document.createElement("div");
   libsBox.className = "stack";
   if (preloadedDrives) {
-    if (preloadedDrives.length === 0) {
+    const hiddenLibCount = preloadedDrives.filter((d) => isSharePointHidden(`lib:${d.id}`)).length;
+    const visibleLibs = preloadedDrives.filter((d) => state.showHiddenSharePoint || !isSharePointHidden(`lib:${d.id}`));
+    if (visibleLibs.length === 0 && hiddenLibCount === 0) {
       const p = document.createElement("p");
       p.className = "muted";
       p.textContent = t("cloud.noLibs");
       libsBox.append(p);
+    } else if (visibleLibs.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = t("cloud.spAllHidden", { count: hiddenLibCount });
+      libsBox.append(p);
     } else {
-      for (const d of preloadedDrives) {
+      for (const d of visibleLibs) {
         libsBox.append(buildDriveCatalogRow(acc, d, site.displayName));
       }
+    }
+    if (hiddenLibCount > 0) {
+      const lBar = document.createElement("div");
+      lBar.className = "hidden-drives-bar";
+      const lBtn = document.createElement("button");
+      lBtn.type = "button";
+      lBtn.className = "link-btn";
+      lBtn.textContent = state.showHiddenSharePoint
+        ? t("cloud.spHiddenToggleHide", { count: hiddenLibCount })
+        : t("cloud.spHiddenToggleShow", { count: hiddenLibCount });
+      lBtn.onclick = () => {
+        state.showHiddenSharePoint = !state.showHiddenSharePoint;
+        renderCloudExplorer(true);
+      };
+      lBar.append(lBtn);
+      libsBox.append(lBar);
     }
     card.append(libsBox);
   }
@@ -1418,7 +1645,7 @@ async function loadAccountDiscovery(accountId, query = "", siteUrl = "") {
   return data;
 }
 
-function fillDriveLetterSelect(sel, freeList, currentLetter = "", excludeMountId = "") {
+function fillDriveLetterSelect(sel, freeList, currentLetter = "", excludeMountId = "", includeAuto = false) {
   if (!sel) return;
   const mounts = (state.latest && state.latest.mounts) || [];
   const mountByLetter = {};
@@ -1432,6 +1659,12 @@ function fillDriveLetterSelect(sel, freeList, currentLetter = "", excludeMountId
   const prev = sel.value;
 
   sel.replaceChildren();
+  if (includeAuto) {
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = t("mega.autoLetter");
+    sel.append(autoOpt);
+  }
   let defaultPick = "";
   for (let code = "D".charCodeAt(0); code <= "Z".charCodeAt(0); code++) {
     const dl = String.fromCharCode(code) + ":";
@@ -1453,6 +1686,10 @@ function fillDriveLetterSelect(sel, freeList, currentLetter = "", excludeMountId
     sel.append(opt);
   }
 
+  if (includeAuto && !curNorm) {
+    sel.value = "";
+    return;
+  }
   const preferred = curNorm || (prev && freeSet.has(prev) ? prev : "") || (freeList && freeList[0]) || defaultPick;
   if (preferred) sel.value = preferred;
 }
@@ -1664,6 +1901,8 @@ function fillMountForm() {
   el("cfg-enabled").checked = Boolean(mc.enabled);
   el("cfg-recycle").checked = Boolean(mc.recycle_bin);
   el("cfg-recycle").disabled = !state.supportedFlags["--vfs-recycle-bin"];
+  const letterRow = el("cfg-drive-letter").closest("label");
+  if (letterRow) letterRow.classList.toggle("hidden", isLinuxHost());
 }
 
 function readMountFormIntoConfig() {
@@ -1837,6 +2076,10 @@ el("btn-popover-add-account").onclick = () => {
   el("account-popover").classList.add("hidden");
   switchView("cloud");
   startBrowserOAuth();
+};
+el("btn-popover-add-mega").onclick = () => {
+  el("account-popover").classList.add("hidden");
+  openMegaModal();
 };
 el("btn-cloud-add-account").onclick = () => startBrowserOAuth();
 el("btn-empty-oauth").onclick = () => startBrowserOAuth();
@@ -2026,12 +2269,306 @@ el("btn-folder-mount-cur").onclick = () => {
   autoAttachDrive(ctx.acc, ctx.drive, cur.id, ctx.stack.length > 1 ? cur.name : "", null, true);
 };
 
+function renderUpdateUI() {
+  const upd = (state.latest && state.latest.update) || state.updateStatus || null;
+  if (!upd) return;
+  state.updateStatus = upd;
+
+  el("upd-cur-badge").textContent = upd.currentVersion || "v1.0.0";
+  el("btn-open-settings").classList.toggle("has-update", !!upd.hasUpdate);
+
+  const banner = el("home-update-banner");
+  const showBanner = !!upd.hasUpdate && upd.status !== "applied";
+  banner.classList.toggle("hidden", !showBanner);
+  if (showBanner) {
+    el("upd-banner-title").textContent = t("upd.availableBannerTitle", { ver: upd.latestVersion || "" });
+    el("upd-banner-sub").textContent = t("upd.availableBannerSub");
+    el("btn-banner-update").disabled = upd.status === "downloading" || upd.status === "verifying" || upd.status === "applying";
+  }
+
+  const progWrap = el("upd-progress-wrap");
+  const progBar = el("upd-progress-bar");
+  const notesEl = el("upd-notes");
+  const btnApply = el("btn-upd-apply");
+  const btnCheck = el("btn-upd-check");
+
+  btnCheck.disabled = upd.status === "checking" || upd.status === "downloading" || upd.status === "verifying" || upd.status === "applying";
+  btnApply.classList.toggle("hidden", !upd.hasUpdate);
+  btnApply.disabled = upd.status === "downloading" || upd.status === "verifying" || upd.status === "applying" || upd.status === "applied";
+
+  const showProg = upd.status === "downloading" || upd.status === "verifying" || upd.status === "applying";
+  progWrap.classList.toggle("hidden", !showProg);
+  if (showProg) {
+    progBar.style.width = `${Math.max(4, Math.min(100, upd.progress || 0))}%`;
+  }
+
+  if (upd.notes && upd.hasUpdate) {
+    notesEl.textContent = upd.notes;
+    notesEl.classList.remove("hidden");
+  } else {
+    notesEl.classList.add("hidden");
+  }
+
+  const stEl = el("upd-status-text");
+  switch (upd.status) {
+    case "checking":
+      stEl.textContent = t("upd.checking");
+      break;
+    case "downloading":
+      stEl.textContent = t("upd.downloading", { pct: upd.progress || 0 });
+      break;
+    case "verifying":
+      stEl.textContent = t("upd.verifying");
+      break;
+    case "applying":
+    case "applied":
+      stEl.textContent = t("upd.applying");
+      break;
+    case "available":
+      stEl.textContent = t("upd.availableSettings", {
+        ver: upd.latestVersion || "",
+        size: upd.assetSize > 0 ? formatBytes(upd.assetSize) : "",
+      });
+      break;
+    case "error":
+      stEl.textContent = upd.error || "Error";
+      break;
+    case "upto_date":
+      stEl.textContent = t("upd.upToDate", { ver: upd.currentVersion || "" });
+      break;
+    default:
+      stEl.textContent = t("upd.upToDate", { ver: upd.currentVersion || "" });
+      break;
+  }
+}
+
+async function checkUpdatesNow(force = true, quiet = false) {
+  try {
+    const resp = await apiFetch(`/api/update/check${force ? "?force=1" : ""}`);
+    const data = await resp.json();
+    state.updateStatus = data;
+    if (state.latest) state.latest.update = data;
+    renderUpdateUI();
+    if (!quiet) {
+      if (data.hasUpdate) {
+        toast(t("upd.availableBannerTitle", { ver: data.latestVersion || "" }));
+      } else if (data.error) {
+        toast(data.error);
+      } else {
+        toast(t("upd.upToDateToast", { ver: data.currentVersion || "" }));
+      }
+    }
+  } catch (e) {
+    if (!quiet) toast(e.message);
+  }
+}
+
+async function applyUpdateNow() {
+  try {
+    const resp = await apiFetch("/api/update/apply", { method: "POST", body: "{}" });
+    const data = await resp.json();
+    state.updateStatus = data;
+    if (state.latest) state.latest.update = data;
+    renderUpdateUI();
+    toast(t("upd.appliedToast"));
+  } catch (e) { toast(e.message); }
+}
+
 function openSettingsModal() {
   el("settings-modal").classList.remove("hidden");
+  renderUpdateUI();
   if (state.sessionToken) loadConfigForm().catch(() => {});
 }
+el("btn-upd-check").onclick = () => checkUpdatesNow(true, false);
+el("btn-upd-apply").onclick = () => applyUpdateNow();
+el("btn-banner-update").onclick = () => applyUpdateNow();
+el("btn-banner-details").onclick = openSettingsModal;
 el("btn-open-settings").onclick = openSettingsModal;
 el("btn-settings-close").onclick = () => el("settings-modal").classList.add("hidden");
+
+async function openMegaModal() {
+  el("mega-password").value = "";
+  el("mega-2fa").value = "";
+  const letterWrap = el("mega-letter").closest("label");
+  if (letterWrap) letterWrap.classList.toggle("hidden", isLinuxHost());
+  el("mega-modal").classList.remove("hidden");
+  try {
+    const resp = await apiFetch("/api/drives/available");
+    const data = await resp.json();
+    fillDriveLetterSelect(el("mega-letter"), data.drives || [], "", "", true);
+  } catch {
+    fillDriveLetterSelect(el("mega-letter"), [], "", "", true);
+  }
+  setTimeout(() => el("mega-email").focus(), 20);
+}
+
+function closeMegaModal() {
+  el("mega-password").value = "";
+  el("mega-2fa").value = "";
+  el("mega-modal").classList.add("hidden");
+}
+
+async function submitMegaModal() {
+  const email = el("mega-email").value.trim();
+  const password = el("mega-password").value;
+  if (!email || !email.includes("@")) {
+    toast(t("mega.missingEmail"));
+    el("mega-email").focus();
+    return;
+  }
+  if (!password) {
+    toast(t("mega.missingPassword"));
+    el("mega-password").focus();
+    return;
+  }
+  const btn = el("btn-mega-confirm");
+  btn.disabled = true;
+  btn.textContent = t("mega.connecting");
+  try {
+    const resp = await apiFetch("/api/mega/connect", {
+      method: "POST",
+      body: JSON.stringify({
+        email,
+        password,
+        twoFa: el("mega-2fa").value.trim(),
+        label: el("mega-label").value.trim(),
+        driveLetter: isLinuxHost() ? "" : el("mega-letter").value,
+        useHttps: el("mega-https").checked,
+        enabled: el("mega-autostart").checked,
+      }),
+    });
+    const data = await resp.json();
+    el("mega-email").value = "";
+    el("mega-label").value = "";
+    closeMegaModal();
+    await refreshState();
+    switchView("home");
+    const m = data.mount;
+    toast(t("mega.connectedToast", {
+      letter: (m && m.config && m.config.drive_letter) || "",
+      label: (m && m.config && m.config.label) || email,
+    }));
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("mega.connectBtn");
+  }
+}
+
+el("btn-cloud-add-mega").onclick = openMegaModal;
+el("btn-empty-mega").onclick = openMegaModal;
+el("btn-cloud-mega-another").onclick = openMegaModal;
+el("btn-mega-close").onclick = closeMegaModal;
+el("btn-mega-cancel").onclick = closeMegaModal;
+el("btn-mega-confirm").onclick = submitMegaModal;
+for (const inpId of ["mega-email", "mega-password", "mega-2fa", "mega-label"]) {
+  el(inpId).onkeydown = (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      submitMegaModal();
+    } else if (ev.key === "Escape") {
+      closeMegaModal();
+    }
+  };
+}
+
+function openFeedbackModal() {
+  el("feedback-modal").classList.remove("hidden");
+  setTimeout(() => el("feedback-title").focus(), 20);
+}
+
+function closeFeedbackModal() {
+  el("feedback-modal").classList.add("hidden");
+}
+
+async function composeFeedbackPayload() {
+  const title = el("feedback-title").value.trim();
+  const description = el("feedback-desc").value.trim();
+  if (!title) {
+    toast(t("feedback.missingTitle"));
+    el("feedback-title").focus();
+    throw new Error("");
+  }
+  if (!description) {
+    toast(t("feedback.missingDesc"));
+    el("feedback-desc").focus();
+    throw new Error("");
+  }
+  const resp = await apiFetch("/api/feedback/compose", {
+    method: "POST",
+    body: JSON.stringify({
+      topic: el("feedback-topic").value,
+      severity: el("feedback-severity").value,
+      title,
+      description,
+      language: getLang(),
+      includeSystemInfo: el("feedback-sysinfo").checked,
+    }),
+  });
+  return resp.json();
+}
+
+async function submitFeedbackChannel(mode) {
+  const btns = [
+    el("btn-feedback-copy"),
+    el("btn-feedback-github"),
+    el("btn-feedback-mailto"),
+    el("btn-feedback-gmail"),
+  ];
+  btns.forEach((b) => { b.disabled = true; });
+  try {
+    const composed = await composeFeedbackPayload();
+    if (mode === "copy") {
+      const fullText = `To: ${composed.recipient}\nSubject: ${composed.subject}\n\n${composed.body}`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(fullText);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = fullText;
+        document.body.append(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      toast(t("feedback.copiedToast"));
+      return;
+    }
+    if (mode === "mailto") {
+      window.location.href = composed.mailtoUrl;
+      closeFeedbackModal();
+      toast(t("feedback.openedToast"));
+      return;
+    }
+    const targetUrl = mode === "github" ? composed.githubIssueUrl : composed.gmailUrl;
+    try {
+      await apiFetch("/api/feedback/open", {
+        method: "POST",
+        body: JSON.stringify({ url: targetUrl }),
+      });
+    } catch {
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    }
+    closeFeedbackModal();
+    toast(t("feedback.openedToast"));
+  } catch (e) {
+    if (e && e.message) toast(e.message);
+  } finally {
+    btns.forEach((b) => { b.disabled = false; });
+  }
+}
+
+el("btn-open-feedback").onclick = openFeedbackModal;
+el("btn-settings-feedback").onclick = () => {
+  el("settings-modal").classList.add("hidden");
+  openFeedbackModal();
+};
+el("btn-feedback-close").onclick = closeFeedbackModal;
+el("btn-feedback-cancel").onclick = closeFeedbackModal;
+el("btn-feedback-copy").onclick = () => submitFeedbackChannel("copy");
+el("btn-feedback-github").onclick = () => submitFeedbackChannel("github");
+el("btn-feedback-mailto").onclick = () => submitFeedbackChannel("mailto");
+el("btn-feedback-gmail").onclick = () => submitFeedbackChannel("gmail");
 
 el("btn-pair-start").onclick = () => beginAutoPairing().catch((e) => toast(e.message));
 el("btn-pair-claim").onclick = async () => {
@@ -2130,6 +2667,12 @@ window.addEventListener("beforeunload", () => {
   if (state.pairTimer) clearInterval(state.pairTimer);
 });
 
-bootstrapAuth().catch((e) => {
-  el("pair-status").textContent = e.message;
-});
+bootstrapAuth()
+  .then(() => {
+    setTimeout(() => {
+      if (state.sessionToken) checkUpdatesNow(false, true).catch(() => {});
+    }, 4500);
+  })
+  .catch((e) => {
+    el("pair-status").textContent = e.message;
+  });

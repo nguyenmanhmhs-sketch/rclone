@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ type WebUI struct {
 	cloudTrash  map[string]string
 	pollPeriod  time.Duration
 	bootID      string
+	upd         *UpdateManager
 
 	activeSSE atomic.Int64
 	tickerMu  sync.Mutex
@@ -45,6 +47,11 @@ func NewWebUI(mgr *Manager, sec *SecurityManager, onPairing func(pairingID, code
 		pollPeriod: 1500 * time.Millisecond,
 		bootID:     fmt.Sprintf("%d", time.Now().UnixNano()),
 	}
+}
+
+// SetUpdater attaches the GitHub Releases UpdateManager to the WebUI.
+func (wui *WebUI) SetUpdater(upd *UpdateManager) {
+	wui.upd = upd
 }
 
 // ActiveSSEClients returns the count of connected EventSource clients.
@@ -87,8 +94,13 @@ func (wui *WebUI) Handler() http.Handler {
 	mux.Handle("/api/accounts/", wui.handleAccountDispatch())
 	mux.Handle("/api/drives/available", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleAvailableDrives)))
 	mux.Handle("/api/mounts/attach", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountAttach)))
+	mux.Handle("/api/mega/connect", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMegaConnect)))
+	mux.Handle("/api/feedback/compose", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleFeedbackCompose)))
+	mux.Handle("/api/feedback/open", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleFeedbackOpen)))
 	mux.Handle("/api/trash/open", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleTrashOpen)))
 	mux.Handle("/api/app/quit", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleAppQuit)))
+	mux.Handle("/api/update/check", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleUpdateCheck)))
+	mux.Handle("/api/update/apply", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleUpdateApply)))
 
 	mux.Handle("/api/mounts/", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountAction)))
 	mux.Handle("/api/queue/", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleQueueAction)))
@@ -224,9 +236,18 @@ func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
 
 	accounts := wui.mgr.Accounts(r.Context(), false)
 	freeDrives, _ := wui.mgr.AvailableDriveLetters()
+	updSnap := UpdateStatus{
+		OS:             runtime.GOOS,
+		CurrentVersion: appReleaseVersion,
+		Status:         "idle",
+	}
+	if wui.upd != nil {
+		updSnap = wui.upd.Snapshot()
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bootId":          wui.bootID,
+		"os":              runtime.GOOS,
 		"summary":         summary,
 		"mounts":          runtimes,
 		"accounts":        accounts,
@@ -234,7 +255,43 @@ func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
 		"pkce":            pkce,
 		"oauth":           pkce,
 		"supportedFlags":  flags,
+		"update":          updSnap,
 	})
+}
+
+func (wui *WebUI) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if wui.upd == nil {
+		writeJSON(w, http.StatusOK, UpdateStatus{
+			OS:             runtime.GOOS,
+			CurrentVersion: appReleaseVersion,
+			Status:         "upto_date",
+		})
+		return
+	}
+	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+	snap := wui.upd.Check(r.Context(), force)
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (wui *WebUI) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if wui.upd == nil {
+		http.Error(w, "updater unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	snap, err := wui.upd.StartApply(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (wui *WebUI) handleConfigDispatch() http.Handler {
@@ -365,7 +422,7 @@ func (wui *WebUI) handleMountAction(w http.ResponseWriter, r *http.Request) {
 		_, runtimes, _ := wui.mgr.Snapshot()
 		for _, rt := range runtimes {
 			if rt.Config.ID == mountID {
-				if err := OpenDriveFolder(rt.Config.DriveLetter + `\`); err != nil {
+				if err := OpenDriveFolder(mountOpenPath(rt.Config.DriveLetter)); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}
@@ -388,7 +445,11 @@ func (wui *WebUI) handleMountAction(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if target == "" {
-					target = "https://www.office.com/launch/onedrive"
+					if strings.EqualFold(rt.Config.Provider, "mega") {
+						target = "https://mega.nz/fm"
+					} else {
+						target = "https://www.office.com/launch/onedrive"
+					}
 				}
 				if err := OpenApprovedURL(target); err != nil {
 					http.Error(w, err.Error(), http.StatusBadRequest)
@@ -884,6 +945,71 @@ func (wui *WebUI) handleMountAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+}
+
+func (wui *WebUI) handleMegaConnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+	var req MegaConnectRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "dữ liệu kết nối MEGA không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	rt, err := wui.mgr.ConnectMegaMount(r.Context(), req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+}
+
+func (wui *WebUI) handleFeedbackCompose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req FeedbackRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "dữ liệu góp ý không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	cfg, runtimes, _ := wui.mgr.Snapshot()
+	res, err := ComposeFeedback(req, appReleaseVersion, &cfg, runtimes)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wui *WebUI) handleFeedbackOpen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid body", http.StatusBadRequest)
+		return
+	}
+	target := strings.TrimSpace(req.URL)
+	if !isApprovedFeedbackOpenURL(target) {
+		http.Error(w, "liên kết góp ý không được phép", http.StatusBadRequest)
+		return
+	}
+	if err := OpenApprovedURL(target); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

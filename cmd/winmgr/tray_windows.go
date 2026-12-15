@@ -176,6 +176,7 @@ type TrayHost struct {
 	hwnd          windows.Handle
 	taskbarMsgID  uint32
 	icons         map[string]windows.Handle
+	lastTrayKey   string
 	lastBalloon   string
 	pendingPairID string
 	pendingCode   string
@@ -465,6 +466,8 @@ func (th *TrayHost) applyNotifyIcon(action uint32, allowBalloon bool) {
 	}
 	copyUTF16(nid.szTip[:], fmt.Sprintf("Cloud Drive: %s", summary.Label))
 
+	trayKey := summary.Color + "|" + summary.Label
+	balloonWanted := false
 	if allowBalloon && (summary.Color == "red" || summary.Color == "yellow") {
 		msgKey := summary.Color + "|" + summary.Reason
 		th.mu.Lock()
@@ -474,6 +477,7 @@ func (th *TrayHost) applyNotifyIcon(action uint32, allowBalloon bool) {
 		}
 		th.mu.Unlock()
 		if changed && summary.Reason != "" {
+			balloonWanted = true
 			nid.uFlags |= nifInfo
 			if summary.Color == "red" {
 				nid.dwInfoFlags = niifError
@@ -483,6 +487,16 @@ func (th *TrayHost) applyNotifyIcon(action uint32, allowBalloon bool) {
 			copyUTF16(nid.szInfoTitle[:], "Cloud Drive")
 			copyUTF16(nid.szInfo[:], summary.Reason)
 		}
+	}
+
+	th.mu.Lock()
+	unchanged := action == nimModify && !balloonWanted && th.lastTrayKey == trayKey
+	if !unchanged {
+		th.lastTrayKey = trayKey
+	}
+	th.mu.Unlock()
+	if unchanged {
+		return
 	}
 
 	_, _, _ = procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))

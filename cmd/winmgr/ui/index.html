@@ -34,6 +34,9 @@
       <button id="btn-refresh-all" type="button" class="icon-btn" data-i18n-title="top.refreshTitle" title="Làm mới tất cả ổ đĩa & tài khoản" aria-label="Refresh">
         <svg class="ico" viewBox="0 0 24 24"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.45 10.9l-1.92-.72A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
       </button>
+      <button id="btn-open-feedback" type="button" class="icon-btn" data-i18n-title="top.feedbackTitle" title="Góp ý &amp; Báo lỗi" aria-label="Feedback">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-7 12h-2v-2h2v2zm0-4h-2V6h2v4z"/></svg>
+      </button>
       <button id="btn-open-settings" type="button" class="icon-btn" data-i18n-title="top.settingsTitle" title="Cài đặt & Hỗ trợ" aria-label="Settings">
         <svg class="ico" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.48.48 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
       </button>
@@ -60,9 +63,10 @@
       <p id="pop-email" class="muted" data-i18n="pop.emailEmpty">Thêm tài khoản để tự động thấy OneDrive &amp; SharePoint</p>
     </div>
     <div class="split-pills">
-      <button id="btn-popover-add-account" type="button" class="pill-action left" data-i18n="pop.addAccount">+ Thêm tài khoản</button>
-      <button id="btn-popover-disconnect" type="button" class="pill-action right" data-i18n="pop.disconnect">Ngắt kết nối</button>
+      <button id="btn-popover-add-account" type="button" class="pill-action left" data-i18n="pop.addMicrosoft">+ Thêm Microsoft</button>
+      <button id="btn-popover-add-mega" type="button" class="pill-action right" data-i18n="pop.addMega">+ Thêm MEGA.nz</button>
     </div>
+    <button id="btn-popover-disconnect" type="button" class="pill-action full-pill hidden" data-i18n="pop.disconnect">Ngắt kết nối tài khoản đang chọn</button>
     <div id="pop-quota-card" class="quota-card hidden">
       <div class="row-between">
         <span id="pop-quota-text" class="quota-text" data-i18n="pop.quotaZero">☁ Đã dùng 0%</span>
@@ -126,6 +130,16 @@
 
       <!-- HOME VIEW -->
       <section id="view-home" class="view active">
+        <div id="home-update-banner" class="update-banner hidden">
+          <div class="update-banner-text">
+            <strong id="upd-banner-title"></strong>
+            <small id="upd-banner-sub" class="muted"></small>
+          </div>
+          <div class="row-gap">
+            <button id="btn-banner-update" type="button" class="btn small primary" data-i18n="upd.applyShort">Cập nhật ngay</button>
+            <button id="btn-banner-details" type="button" class="btn small" data-i18n="upd.detailsBtn">Chi tiết</button>
+          </div>
+        </div>
         <div class="home-grid">
           <div class="home-left stack">
             <div class="card hero-card">
@@ -178,15 +192,25 @@
             <div class="row-gap">
               <select id="cloud-account-select" class="account-select"></select>
               <button id="btn-cloud-add-account" type="button" class="btn primary" data-i18n="cloud.addAccountBtn">+ Thêm tài khoản Microsoft</button>
+              <button id="btn-cloud-add-mega" type="button" class="btn" data-i18n="cloud.addMegaBtn">+ Kết nối MEGA.nz</button>
             </div>
           </div>
+        </div>
+
+        <div id="cloud-mega-card" class="card stack hidden">
+          <div class="row-between wrap">
+            <h3 data-i18n="cloud.megaSectionTitle">Ổ đĩa MEGA.nz đã kết nối</h3>
+            <button id="btn-cloud-mega-another" type="button" class="btn small" data-i18n="cloud.addMegaBtn">+ Kết nối MEGA.nz</button>
+          </div>
+          <div id="cloud-mega-list" class="stack"></div>
         </div>
 
         <div id="cloud-empty-state" class="card stack hidden">
           <h3 data-i18n="cloud.emptyTitle">Chưa có tài khoản Microsoft nào được kết nối</h3>
           <p class="muted" data-i18n="cloud.emptyDesc">Bấm nút bên dưới để tự động mở trình duyệt và chọn tài khoản Microsoft (OneDrive cá nhân, doanh nghiệp hoặc SharePoint trường/công ty).</p>
-          <div>
+          <div class="row-gap wrap">
             <button id="btn-empty-oauth" type="button" class="btn primary" data-i18n="cloud.emptyBtn">Mở trình duyệt đăng nhập Microsoft</button>
+            <button id="btn-empty-mega" type="button" class="btn" data-i18n="cloud.addMegaBtn">+ Kết nối MEGA.nz</button>
           </div>
         </div>
 
@@ -363,12 +387,28 @@
           <button id="btn-cfg-save" type="button" class="btn primary" data-i18n="settings.saveBtn">Lưu thay đổi</button>
           <button id="btn-bench-refresh" type="button" class="btn" data-i18n="settings.refreshFilesBtn">Làm mới danh sách tệp của ổ</button>
         </div>
+        <div class="details-box stack">
+          <div class="row-between wrap">
+            <div>
+              <strong data-i18n="upd.sectionTitle">Kiểm tra &amp; Cập nhật ứng dụng</strong>
+              <p id="upd-status-text" class="muted" style="margin-top:3px"></p>
+            </div>
+            <span id="upd-cur-badge" class="status-pill gray">v1.0.0</span>
+          </div>
+          <div id="upd-progress-wrap" class="bar-wrap hidden"><div id="upd-progress-bar" class="bar-fill"></div></div>
+          <pre id="upd-notes" class="codebox hidden"></pre>
+          <div class="row-gap wrap">
+            <button id="btn-upd-check" type="button" class="btn small" data-i18n="upd.checkBtn">Kiểm tra cập nhật</button>
+            <button id="btn-upd-apply" type="button" class="btn small primary hidden" data-i18n="upd.applyBtn">Tải &amp; cập nhật trọn gói</button>
+          </div>
+        </div>
       </div>
 
       <div id="subtab-logs" class="subpanel stack">
         <p class="muted" data-i18n="settings.supportDesc">Nếu ổ đĩa đồng bộ chậm hoặc gặp sự cố, bạn có thể tải tệp chẩn đoán để gửi kỹ thuật viên kiểm tra (hoàn toàn không chứa mật khẩu hay nội dung tệp của bạn).</p>
         <div class="row-gap wrap">
           <button id="btn-log-zip" type="button" class="btn primary" data-i18n="settings.exportZip">Tải gói hỗ trợ (.zip)</button>
+          <button id="btn-settings-feedback" type="button" class="btn" data-i18n="settings.feedbackBtn">Gửi góp ý / Báo lỗi</button>
         </div>
         <details class="details-box">
           <summary data-i18n="settings.logsSummary">Xem nhật ký hoạt động gần đây</summary>
@@ -387,6 +427,86 @@
             <pre id="log-lines" class="codebox logbox"></pre>
           </div>
         </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- MEGA.NZ CONNECT MODAL -->
+  <div id="mega-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mega-modal-title">
+    <div class="modal-card stack">
+      <div class="row-between">
+        <h3 id="mega-modal-title" data-i18n="mega.modalTitle">Kết nối ổ đĩa MEGA.nz</h3>
+        <button id="btn-mega-close" type="button" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <p class="muted" data-i18n="mega.modalDesc">Đăng nhập tài khoản MEGA.nz để gắn thẳng thành ổ đĩa trên máy tính với Thùng rác an toàn và bộ nhớ đệm ngoại tuyến.</p>
+      <label><span data-i18n="mega.emailLabel">Email tài khoản MEGA</span>
+        <input id="mega-email" type="email" autocomplete="username" data-i18n-ph="mega.emailPh" placeholder="ten@example.com" />
+      </label>
+      <label><span data-i18n="mega.passwordLabel">Mật khẩu MEGA (được mã hóa ngay khi lưu)</span>
+        <input id="mega-password" type="password" autocomplete="current-password" data-i18n-ph="mega.passwordPh" placeholder="••••••••" />
+      </label>
+      <label><span data-i18n="mega.twoFaLabel">Mã bảo mật 2FA (để trống nếu không bật 2FA)</span>
+        <input id="mega-2fa" type="text" inputmode="numeric" maxlength="12" autocomplete="one-time-code" data-i18n-ph="mega.twoFaPh" placeholder="Mã 6 số từ ứng dụng Authenticator" />
+      </label>
+      <div class="grid-2">
+        <label><span data-i18n="mega.labelInput">Tên hiển thị ổ đĩa</span>
+          <input id="mega-label" type="text" maxlength="80" data-i18n-ph="mega.labelPh" placeholder="Ví dụ: MEGA Cá nhân" />
+        </label>
+        <label><span data-i18n="mega.letterLabel">Chữ cái ổ đĩa cố định</span>
+          <select id="mega-letter"></select>
+        </label>
+      </div>
+      <label class="check-line"><input id="mega-https" type="checkbox" /> <span data-i18n="mega.httpsCheck">Dùng HTTPS khi kết nối MEGA (bật nếu mạng chặn cổng chuẩn)</span></label>
+      <label class="check-line"><input id="mega-autostart" type="checkbox" checked /> <span data-i18n="mega.autostartCheck">Tự động gắn ổ đĩa này mỗi khi bật máy</span></label>
+      <div class="row-end row-gap">
+        <button id="btn-mega-cancel" type="button" class="btn" data-i18n="letterModal.cancel">Hủy</button>
+        <button id="btn-mega-confirm" type="button" class="btn primary" data-i18n="mega.connectBtn">Xác minh &amp; Gắn ổ MEGA</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- FEEDBACK & BUG REPORT MODAL -->
+  <div id="feedback-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title">
+    <div class="modal-card modal-wide stack">
+      <div class="row-between">
+        <h3 id="feedback-modal-title" data-i18n="feedback.modalTitle">Góp ý &amp; Báo lỗi</h3>
+        <button id="btn-feedback-close" type="button" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <p class="muted" data-i18n="feedback.recipientNote">Phản hồi của bạn sẽ được soạn sẵn gửi tới nguyenmanh.mhs@gmail.com (hoặc mở GitHub Issue).</p>
+      <div class="grid-2">
+        <label><span data-i18n="feedback.topicLabel">Chủ đề góp ý</span>
+          <select id="feedback-topic">
+            <option value="sync_mount" data-i18n="feedback.topicSync">Đồng bộ / Gắn ổ đĩa</option>
+            <option value="account_auth" data-i18n="feedback.topicAuth">Tài khoản &amp; Đăng nhập (OneDrive / MEGA)</option>
+            <option value="ui_ux" data-i18n="feedback.topicUI">Giao diện &amp; Trải nghiệm</option>
+            <option value="feature_request" data-i18n="feedback.topicFeature">Đề xuất tính năng mới</option>
+            <option value="other" data-i18n="feedback.topicOther">Khác</option>
+          </select>
+        </label>
+        <label><span data-i18n="feedback.severityLabel">Mức độ nghiêm trọng</span>
+          <select id="feedback-severity">
+            <option value="low" data-i18n="feedback.sevLow">Thấp — Góp ý nhỏ / Trải nghiệm</option>
+            <option value="medium" selected data-i18n="feedback.sevMedium">Trung bình — Bất tiện nhưng vẫn dùng được</option>
+            <option value="high" data-i18n="feedback.sevHigh">Cao — Hỏng tính năng chính</option>
+            <option value="critical" data-i18n="feedback.sevCritical">Nghiêm trọng — Treo app / Lỗi mất đồng bộ</option>
+          </select>
+        </label>
+      </div>
+      <label><span data-i18n="feedback.titleLabel">Tiêu đề tóm tắt</span>
+        <input id="feedback-title" type="text" maxlength="160" data-i18n-ph="feedback.titlePh" placeholder="Ví dụ: Không mở được thư mục ổ X hoặc gợi ý thêm tính năng..." />
+      </label>
+      <label><span data-i18n="feedback.descLabel">Mô tả chi tiết &amp; Các bước tái hiện</span>
+        <textarea id="feedback-desc" rows="5" maxlength="4000" data-i18n-ph="feedback.descPh" placeholder="Hãy mô tả điều bạn gặp hoặc mong muốn cải thiện..."></textarea>
+      </label>
+      <label class="check-line"><input id="feedback-sysinfo" type="checkbox" checked /> <span data-i18n="feedback.includeSysInfo">Đính kèm thông số phiên bản &amp; số lượng ổ (đã ẩn email và mọi mật khẩu)</span></label>
+      <div class="row-between wrap">
+        <button id="btn-feedback-cancel" type="button" class="btn" data-i18n="letterModal.cancel">Hủy</button>
+        <div class="row-gap wrap">
+          <button id="btn-feedback-copy" type="button" class="btn" data-i18n="feedback.copyBtn">Sao chép nội dung</button>
+          <button id="btn-feedback-github" type="button" class="btn" data-i18n="feedback.githubBtn">Mở GitHub Issue</button>
+          <button id="btn-feedback-mailto" type="button" class="btn" data-i18n="feedback.mailtoBtn">Mở app Mail</button>
+          <button id="btn-feedback-gmail" type="button" class="btn primary" data-i18n="feedback.gmailBtn">Gửi qua Gmail</button>
+        </div>
       </div>
     </div>
   </div>

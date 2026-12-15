@@ -47,6 +47,7 @@ type MountConfig struct {
 	DriveLetter        string `json:"drive_letter"`
 	AccountEmail       string `json:"account_email,omitempty"`
 	WebURL             string `json:"web_url,omitempty"`
+	Provider           string `json:"provider,omitempty"`
 	Enabled            bool   `json:"enabled"`
 	Hidden             bool   `json:"hidden,omitempty"`
 	RCAddr             string `json:"rc_addr"`
@@ -116,15 +117,16 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("mount %q: invalid characters in label", m.ID)
 		}
 
-		dl := strings.ToUpper(strings.TrimSpace(m.DriveLetter))
-		if !driveLetterRe.MatchString(dl) {
+		normTarget, ok := validateMountTargetOS(m.DriveLetter)
+		if !ok {
 			return fmt.Errorf("mount %q: invalid drive_letter %q", m.ID, m.DriveLetter)
 		}
-		if seenDrives[dl] {
-			return fmt.Errorf("duplicate drive_letter %q", dl)
+		targetKey := strings.ToLower(normTarget)
+		if seenDrives[targetKey] {
+			return fmt.Errorf("duplicate drive_letter %q", normTarget)
 		}
-		seenDrives[dl] = true
-		m.DriveLetter = dl
+		seenDrives[targetKey] = true
+		m.DriveLetter = normTarget
 
 		if err := validateLoopbackAddr(m.RCAddr); err != nil {
 			return fmt.Errorf("mount %q rc_addr: %w", m.ID, err)
@@ -306,6 +308,12 @@ func SaveConfigAtomic(path string, expectedVersion int, cfg *Config) error {
 // BuildMountArgs constructs rclone mount CLI arguments without exposing secrets.
 // supportedFlags may be nil for dry-run preview; when non-nil, custom patch flags are
 // only emitted if confirmed present in the target rclone binary.
+func isOneDriveProvider(provider string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	return p == "" || p == "onedrive"
+}
+
+// BuildMountArgs constructs safe rclone mount CLI flags from validated MountConfig and ManagerConfig.
 func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, supportedFlags map[string]bool) ([]string, error) {
 	if m.HardDelete {
 		return nil, fmt.Errorf("mount %q: hard_delete cannot be enabled", m.ID)
@@ -354,11 +362,13 @@ func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, s
 	if m.RecycleBin && supports("--vfs-recycle-bin") {
 		args = append(args, "--vfs-recycle-bin")
 	}
-	if m.NoVersions {
-		args = append(args, "--onedrive-no-versions")
-	}
-	if m.Delta {
-		args = append(args, "--onedrive-delta")
+	if isOneDriveProvider(m.Provider) {
+		if m.NoVersions {
+			args = append(args, "--onedrive-no-versions")
+		}
+		if m.Delta {
+			args = append(args, "--onedrive-delta")
+		}
 	}
 	if m.IgnoreSize {
 		args = append(args, "--ignore-size")

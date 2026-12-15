@@ -470,3 +470,66 @@ func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
 	rec = authedReq(http.MethodPost, "/api/accounts/"+accID+"/disconnect", `{}`)
 	require.Equal(t, http.StatusOK, rec.Code)
 }
+
+func TestWebUIMegaConnectAndFeedbackEndpoints(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	sec := NewSecurityManager("127.0.0.1:5588", time.Hour, 30*time.Second)
+	wui := NewWebUI(mgr, sec, nil, nil)
+	h := wui.Handler()
+
+	cookies, sessTok, csrfTok := pairDashboardTestClient(t, h, sec)
+	authedPost := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:5588"+path, strings.NewReader(body))
+		req.Host = "127.0.0.1:5588"
+		req.Header.Set("Origin", "http://127.0.0.1:5588")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		req.Header.Set(sessionHeaderName, sessTok)
+		req.Header.Set(csrfHeaderName, csrfTok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unauthenticated feedback compose must fail.
+	unauthReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:5588/api/feedback/compose", strings.NewReader(`{}`))
+	unauthReq.Host = "127.0.0.1:5588"
+	unauthReq.Header.Set("Origin", "http://127.0.0.1:5588")
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	assert.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+	// Valid feedback compose returns formatted recipient + Gmail + mailto + GitHub URLs.
+	rec := authedPost("/api/feedback/compose", `{"topic":"feature_request","severity":"low","title":"Thêm chế độ tối","description":"Rất hữu ích","includeSystemInfo":true}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "nguyenmanh.mhs@gmail.com")
+	assert.Contains(t, rec.Body.String(), "https://mail.google.com/mail/")
+
+	// Reject disallowed URL in /api/feedback/open.
+	rec = authedPost("/api/feedback/open", `{"url":"https://evil.example.com/"}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// MEGA connect endpoint validates and mounts cleanly via mocked probe.
+	rcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer rcSrv.Close()
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		return NewRCClient(strings.TrimPrefix(rcSrv.URL, "http://"), "", "")
+	}
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) { return []string{"M:"}, nil }
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		return newFakeProc(4502), nil
+	}
+	total := int64(20 << 30)
+	used := int64(2 << 30)
+	mgr.megaProbeFn = func(ctx context.Context, remote string) (*AboutResponse, error) {
+		return &AboutResponse{Total: &total, Used: &used}, nil
+	}
+	rec = authedPost("/api/mega/connect", `{"email":"mega@example.com","password":"pw","label":"MEGA Test","driveLetter":"M:"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"provider":"mega"`)
+	assert.Contains(t, rec.Body.String(), `"drive_letter":"M:"`)
+}

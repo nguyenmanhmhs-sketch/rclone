@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -83,4 +84,42 @@ func TestRcloneConfStoreRejectsEncryptedConfig(t *testing.T) {
 		TokenJSON: `{"access_token":"a"}`,
 	})
 	assert.ErrorIs(t, err, ErrEncryptedRcloneConf)
+}
+
+func TestRcloneConfStoreMegaCRUDAndObscuredPassword(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "rclone.conf")
+	store := NewRcloneConfStore(confPath, "")
+
+	require.NoError(t, store.UpsertMegaRemote(RcloneMegaRemote{
+		Name:      "mega_personal",
+		User:      "user@mega.test",
+		PassPlain: "SuperSecret!123",
+		TwoFA:     "123456",
+		UseHTTPS:  true,
+	}))
+
+	raw, err := os.ReadFile(confPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "SuperSecret!123")
+	assert.Contains(t, string(raw), "type = mega")
+	assert.Contains(t, string(raw), "use_https = true")
+	assert.Contains(t, string(raw), "2fa = 123456")
+
+	megas, err := store.ListMegaRemotes()
+	require.NoError(t, err)
+	require.Len(t, megas, 1)
+	assert.Equal(t, "mega_personal", megas[0].Name)
+	assert.Equal(t, "user@mega.test", megas[0].User)
+	assert.True(t, megas[0].UseHTTPS)
+
+	revealed, err := obscure.Reveal(megas[0].PassObscure)
+	require.NoError(t, err)
+	assert.Equal(t, "SuperSecret!123", revealed)
+
+	require.NoError(t, store.ClearMegaTwoFA("mega_personal:"))
+	megasAfter, err := store.ListMegaRemotes()
+	require.NoError(t, err)
+	require.Len(t, megasAfter, 1)
+	assert.Empty(t, megasAfter[0].TwoFA)
 }

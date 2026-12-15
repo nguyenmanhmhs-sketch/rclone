@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,9 +74,10 @@ type MountRuntime struct {
 	NeedsRestart  bool               `json:"needsRestart,omitempty"`
 	Quota         *DriveQuota        `json:"quota,omitempty"`
 
-	proc   MountProcess
-	rc     *RCClient
-	doneCh chan struct{}
+	proc      MountProcess
+	rc        *RCClient
+	doneCh    chan struct{}
+	startedAt time.Time
 }
 
 // AggregateSummary describes the overall Tray color and banner state.
@@ -117,6 +119,7 @@ type Manager struct {
 	freeDrivesFn   func([]string) ([]string, error)
 	rcFactory      func(cfg MountConfig, mgr ManagerConfig) *RCClient
 	processStarter func(ctx context.Context, rclonePath string, args []string) (MountProcess, error)
+	megaProbeFn    func(ctx context.Context, remote string) (*AboutResponse, error)
 	nowFn          func() time.Time
 }
 
@@ -168,6 +171,7 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 	}
 	authMgr.onChangeFn = m.BumpSeq
 	authMgr.onCompleteFn = m.handleOAuthCompleted
+	m.megaProbeFn = m.probeMegaAbout
 	if err := m.ensureRCCredentialsLocked(); err != nil {
 		return nil, err
 	}
@@ -371,12 +375,21 @@ func (m *Manager) StartMount(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return err
 	}
+	if prepErr := prepareMountPoint(rt.Config.DriveLetter, rt.Config.Label); prepErr != nil {
+		rt.State = StateFailed
+		rt.Reason = prepErr.Error()
+		m.notifyLocked()
+		m.mu.Unlock()
+		return prepErr
+	}
 
 	rt.State = StateStarting
 	rt.Reason = ""
 	rt.ProcessSeq++
 	rt.Stale = false
-	rt.LastUpdated = m.nowFn()
+	now := m.nowFn()
+	rt.LastUpdated = now
+	rt.startedAt = now
 	rt.rc = m.rcFactory(rt.Config, m.cfg.Manager)
 	m.notifyLocked()
 	starter := m.processStarter
@@ -444,8 +457,10 @@ func (m *Manager) StopMount(ctx context.Context, id string, force bool) error {
 		m.mu.Unlock()
 		return fmt.Errorf("unknown mount %q", id)
 	}
+	mountTarget := rt.Config.DriveLetter
 	if rt.State == StateStopped {
 		m.mu.Unlock()
+		cleanupMountPoint(mountTarget)
 		return nil
 	}
 	rt.State = StateStopping
@@ -496,6 +511,7 @@ func (m *Manager) StopMount(ctx context.Context, id string, force bool) error {
 		m.notifyLocked()
 		m.mu.Unlock()
 	}
+	cleanupMountPoint(mountTarget)
 	return nil
 }
 
@@ -529,6 +545,7 @@ func (m *Manager) PollOnce(ctx context.Context) {
 			cfg := rt.Config
 			rc := rt.rc
 			backoffUntil := rt.BackoffUntil
+			startedAt := rt.startedAt
 			m.mu.RUnlock()
 
 			if state == StateBackoff && !backoffUntil.IsZero() && !m.nowFn().Before(backoffUntil) {
@@ -540,6 +557,10 @@ func (m *Manager) PollOnce(ctx context.Context) {
 			}
 
 			res := m.checker.Check(ctx, cfg, rc)
+			if res.State == StateStarting && !startedAt.IsZero() && m.nowFn().Sub(startedAt) > 3*time.Minute {
+				res.State = StateDegraded
+				res.Reason = "khởi tạo ổ đĩa quá lâu; kiểm tra mạng hoặc thử Tạm tháo rồi Bật lại"
+			}
 
 			m.mu.Lock()
 			cur := m.mounts[id]
@@ -774,11 +795,13 @@ func (m *Manager) Snapshot() (Config, []MountRuntime, AggregateSummary) {
 			if summary.Reason == "" {
 				summary.Reason = fmt.Sprintf("%s: %s", rt.Config.DriveLetter, rt.Reason)
 			}
-		case StateDegraded, StateBackoff, StateStarting, StateStopping, StateUnknown:
+		case StateDegraded, StateBackoff:
 			hasYellow = true
 			if summary.Reason == "" && rt.Reason != "" {
 				summary.Reason = fmt.Sprintf("%s: %s", rt.Config.DriveLetter, rt.Reason)
 			}
+		case StateStarting, StateStopping, StateUnknown:
+			hasYellow = true
 		default:
 			if rt.Stale || rt.PausedCount > 0 {
 				hasYellow = true
@@ -981,26 +1004,36 @@ func (m *Manager) HydrateAccountsBackground() {
 }
 
 func (m *Manager) hydrateMountQuotas(ctx context.Context, force bool) {
-	if m.graph == nil || m.store == nil {
+	if m.store == nil {
 		return
 	}
-	remotes, err := m.store.ListOneDriveRemotes()
-	if err != nil {
-		return
+	var remotes []RcloneOneDriveRemote
+	if list, err := m.store.ListOneDriveRemotes(); err == nil {
+		remotes = list
 	}
 	remByName := make(map[string]RcloneOneDriveRemote, len(remotes))
 	for _, r := range remotes {
 		remByName[strings.ToLower(r.Name)] = r
+	}
+	megaByName := make(map[string]RcloneMegaRemote)
+	if mList, err := m.store.ListMegaRemotes(); err == nil {
+		for _, mr := range mList {
+			megaByName[strings.ToLower(mr.Name)] = mr
+		}
 	}
 
 	_, runtimes, _ := m.Snapshot()
 	accList := m.accounts.List(runtimes)
 
 	type targetMount struct {
-		id      string
-		accID   string
-		driveID string
-		curNil  bool
+		id         string
+		accID      string
+		driveID    string
+		remote     string
+		isMega     bool
+		rc         *RCClient
+		state      HealthState
+		curNil     bool
 	}
 	var targets []targetMount
 	for _, rt := range runtimes {
@@ -1008,6 +1041,21 @@ func (m *Manager) hydrateMountQuotas(ctx context.Context, force bool) {
 			continue
 		}
 		remName := strings.ToLower(NormalizeRemoteSection(rt.Config.Remote))
+		_, isMegaRemote := megaByName[remName]
+		if strings.EqualFold(rt.Config.Provider, "mega") || isMegaRemote {
+			targets = append(targets, targetMount{
+				id:     rt.Config.ID,
+				remote: rt.Config.Remote,
+				isMega: true,
+				rc:     rt.rc,
+				state:  rt.State,
+				curNil: rt.Quota == nil,
+			})
+			continue
+		}
+		if m.graph == nil {
+			continue
+		}
 		remMeta := remByName[remName]
 		accID := ""
 		for _, a := range accList {
@@ -1028,15 +1076,36 @@ func (m *Manager) hydrateMountQuotas(ctx context.Context, force bool) {
 	}
 
 	for _, tm := range targets {
-		ts, _, snap, remMeta, gErr := m.accounts.GetTokenAndCredentials(tm.accID)
-		if gErr != nil || ts == nil {
-			continue
-		}
-		qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		q, qErr := m.graph.GetDriveQuota(qCtx, ts, remMeta.Region, tm.driveID)
-		cancel()
-		if qErr != nil || q == nil {
-			q = snap.Quota
+		var q *DriveQuota
+		if tm.isMega {
+			if tm.state == StateStarting {
+				continue
+			}
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			var about *AboutResponse
+			var aErr error
+			if tm.rc != nil && tm.state != StateStopped {
+				about, aErr = tm.rc.OperationsAbout(qCtx, tm.remote)
+			}
+			if (aErr != nil || about == nil) && m.megaProbeFn != nil && tm.state == StateStopped {
+				about, aErr = m.megaProbeFn(qCtx, tm.remote)
+			}
+			cancel()
+			if aErr == nil && about != nil {
+				q = quotaFromAbout(about)
+			}
+		} else {
+			ts, _, snap, remMeta, gErr := m.accounts.GetTokenAndCredentials(tm.accID)
+			if gErr != nil || ts == nil {
+				continue
+			}
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			var qErr error
+			q, qErr = m.graph.GetDriveQuota(qCtx, ts, remMeta.Region, tm.driveID)
+			cancel()
+			if qErr != nil || q == nil {
+				q = snap.Quota
+			}
 		}
 		if q == nil {
 			continue
@@ -1243,6 +1312,52 @@ func makeUniqueSlug(base string, used map[string]bool, fallback string) string {
 	return cand
 }
 
+func (m *Manager) resolveNewMountSlot(label, requestedDriveLetter string) (string, string, string, Config, error) {
+	freeLetters, err := m.AvailableDriveLetters()
+	if err != nil {
+		return "", "", "", Config{}, err
+	}
+	cfg, _, _ := m.Snapshot()
+	usedTargets := make(map[string]bool, len(cfg.Mounts))
+	usedIDs := make(map[string]bool, len(cfg.Mounts))
+	for _, mc := range cfg.Mounts {
+		usedIDs[mc.ID] = true
+		usedTargets[strings.ToLower(mc.DriveLetter)] = true
+	}
+
+	dl := ""
+	if strings.TrimSpace(requestedDriveLetter) != "" {
+		candidate := requestedDriveLetter
+		if runtime.GOOS == "windows" || !strings.HasPrefix(strings.TrimSpace(candidate), "/") {
+			candidate = normalizeDriveLetterInput(candidate)
+		}
+		norm, ok := validateMountTargetOS(candidate)
+		if !ok {
+			return "", "", "", Config{}, fmt.Errorf("đích gắn ổ %q không hợp lệ", requestedDriveLetter)
+		}
+		if runtime.GOOS == "windows" && !sliceContainsFold(freeLetters, norm) {
+			return "", "", "", Config{}, fmt.Errorf("ký tự ổ %s đang được sử dụng hoặc không hợp lệ", norm)
+		}
+		if usedTargets[strings.ToLower(norm)] {
+			return "", "", "", Config{}, fmt.Errorf("đích gắn ổ %s đã tồn tại", norm)
+		}
+		dl = norm
+	} else {
+		dl, err = nextDefaultMountTarget(strings.TrimSpace(label), freeLetters, usedTargets)
+		if err != nil {
+			return "", "", "", Config{}, err
+		}
+	}
+
+	baseID := strings.ToLower(filepath.Base(strings.TrimSuffix(dl, ":")))
+	mountID := makeUniqueSlug(baseID, usedIDs, "drive")
+	rcAddr, err := nextFreeLoopbackRC(cfg)
+	if err != nil {
+		return "", "", "", Config{}, err
+	}
+	return dl, mountID, rcAddr, cfg, nil
+}
+
 // AttachCloudDrive provisions a new remote section in rclone.conf, updates mounts.json safely, and mounts the drive.
 func (m *Manager) AttachCloudDrive(ctx context.Context, req AttachMountRequest) (*MountRuntime, error) {
 	if strings.TrimSpace(req.AccountID) == "" {
@@ -1261,32 +1376,19 @@ func (m *Manager) AttachCloudDrive(ctx context.Context, req AttachMountRequest) 
 		return nil, err
 	}
 
-	freeLetters, err := m.AvailableDriveLetters()
+	dl, mountID, rcAddr, cfg, err := m.resolveNewMountSlot(req.Label, req.DriveLetter)
 	if err != nil {
 		return nil, err
 	}
-	dl := normalizeDriveLetterInput(req.DriveLetter)
-	if dl == "" {
-		if len(freeLetters) == 0 {
-			return nil, errors.New("không còn ký tự ổ đĩa trống trên máy")
-		}
-		dl = freeLetters[0]
-	}
-	if !sliceContainsFold(freeLetters, dl) {
-		return nil, fmt.Errorf("ký tự ổ %s đang được sử dụng hoặc không hợp lệ", dl)
-	}
-
-	cfg, _, _ := m.Snapshot()
-	usedIDs := make(map[string]bool, len(cfg.Mounts))
-	for _, mc := range cfg.Mounts {
-		usedIDs[mc.ID] = true
-	}
-	baseID := strings.ToLower(strings.TrimSuffix(dl, ":"))
-	mountID := makeUniqueSlug(baseID, usedIDs, "drive")
 
 	usedRemotes := make(map[string]bool)
 	if remotes, listErr := m.store.ListOneDriveRemotes(); listErr == nil {
 		for _, r := range remotes {
+			usedRemotes[strings.ToLower(r.Name)] = true
+		}
+	}
+	if megaRemotes, listErr := m.store.ListMegaRemotes(); listErr == nil {
+		for _, r := range megaRemotes {
 			usedRemotes[strings.ToLower(r.Name)] = true
 		}
 	}
@@ -1296,11 +1398,6 @@ func (m *Manager) AttachCloudDrive(ctx context.Context, req AttachMountRequest) 
 	remSlug := makeUniqueSlug("od_"+strings.TrimSuffix(mountID, "_")+ "_" + strings.Split(accSnap.Email, "@")[0], usedRemotes, "od_"+mountID)
 	for n := 2; usedRemotes[strings.ToLower(remSlug)] || m.store.HasRemote(remSlug); n++ {
 		remSlug = fmt.Sprintf("od_%s_%d", mountID, n)
-	}
-
-	rcAddr, err := nextFreeLoopbackRC(cfg)
-	if err != nil {
-		return nil, err
 	}
 
 	label := strings.TrimSpace(req.Label)

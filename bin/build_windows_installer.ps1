@@ -5,7 +5,8 @@
 #>
 param(
     [string]$WinFspMsiPath = "",
-    [string]$OutputExe = ""
+    [string]$OutputExe = "",
+    [string]$Version = "v1.0.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -105,7 +106,7 @@ try {
         -LdFlags "-s -w"
 
     # 3. Build rclone-winmgr.exe
-    Write-Host "Building rclone-winmgr.exe..."
+    Write-Host "Building rclone-winmgr.exe ($Version)..."
     Invoke-BuildWithSyso `
         -SysoDir (Join-Path $repoRoot "cmd\winmgr") `
         -BinaryName "rclone-winmgr.exe" `
@@ -114,7 +115,7 @@ try {
         -Company "rClone Cloud Drive" `
         -Package "./cmd/winmgr" `
         -OutPath (Join-Path $stageDir "rclone-winmgr.exe") `
-        -LdFlags "-s -w -H=windowsgui"
+        -LdFlags "-s -w -H=windowsgui -X main.appReleaseVersion=$Version"
 
     # 4. Build lightweight uninstaller binary BEFORE embedding payload/bundle.zip
     if (Test-Path -LiteralPath $payloadZip) {
@@ -133,16 +134,30 @@ try {
 
     Copy-Item -LiteralPath $iconPath -Destination (Join-Path $stageDir "rclone.ico") -Force
 
-    # 5. Pack bundle.zip and build single-file Setup executable
+    # 5. Pack bundle.zip using FileShare.ReadWrite so concurrent AV scanning never blocks archiving.
     Write-Host "Packing embedded payload bundle.zip..."
-    for ($attempt = 1; $attempt -le 6; $attempt++) {
+    Add-Type -AssemblyName System.IO.Compression
+    if (Test-Path -LiteralPath $payloadZip) { Remove-Item -LiteralPath $payloadZip -Force }
+    $fsOut = [System.IO.File]::Create($payloadZip)
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($fsOut, [System.IO.Compression.ZipArchiveMode]::Create, $false)
         try {
-            Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $payloadZip -CompressionLevel Optimal -Force
-            break
-        } catch {
-            if ($attempt -eq 6) { throw }
-            Start-Sleep -Milliseconds 800
+            foreach ($src in (Get-ChildItem -LiteralPath $stageDir -File)) {
+                $entry = $zip.CreateEntry($src.Name, [System.IO.Compression.CompressionLevel]::Optimal)
+                $es = $entry.Open()
+                $fsIn = [System.IO.File]::Open($src.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+                try {
+                    $fsIn.CopyTo($es)
+                } finally {
+                    $fsIn.Dispose()
+                    $es.Dispose()
+                }
+            }
+        } finally {
+            $zip.Dispose()
         }
+    } finally {
+        $fsOut.Dispose()
     }
 
     Write-Host "Building $OutputExe..."

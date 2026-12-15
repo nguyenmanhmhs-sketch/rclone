@@ -105,6 +105,8 @@ func main() {
 	wui := NewWebUI(mgr, sec, func(pairingID, _ string) {
 		_ = sec.ApprovePairing(pairingID)
 	}, quitApp)
+	upd := NewUpdateManager(mgr.BumpSeq)
+	wui.SetUpdater(upd)
 
 	if !*noTray {
 		tray = NewTrayHost(mgr, sec, cfg.Manager.ListenAddr, quitApp)
@@ -140,8 +142,36 @@ func main() {
 		}()
 	}
 
-	// Background 5-minute health loop when SSE dashboard clients are closed.
+	if tray != nil {
+		traySub := mgr.Subscribe()
+		go func() {
+			defer mgr.Unsubscribe(traySub)
+			for {
+				select {
+				case <-appCtx.Done():
+					return
+				case _, ok := <-traySub:
+					if !ok {
+						return
+					}
+					tray.Refresh()
+				}
+			}
+		}()
+	}
+
+	// Quick initial probe 2s after startup so tray transitions promptly from Starting -> Healthy even without UI open,
+	// followed by the background 5-minute health loop when SSE dashboard clients are closed.
 	go func() {
+		select {
+		case <-appCtx.Done():
+			return
+		case <-time.After(2 * time.Second):
+			if wui.ActiveSSEClients() == 0 {
+				mgr.PollOnce(appCtx)
+			}
+		}
+
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -151,9 +181,6 @@ func main() {
 			case <-ticker.C:
 				if wui.ActiveSSEClients() == 0 {
 					mgr.PollOnce(appCtx)
-					if tray != nil {
-						tray.Refresh()
-					}
 				}
 			}
 		}
@@ -182,23 +209,6 @@ func main() {
 	cancelHTTP()
 }
 
-func defaultRclonePath() string {
-	exe, err := os.Executable()
-	if err == nil {
-		candidate := filepath.Join(filepath.Dir(exe), "rclone.exe")
-		if st, stErr := os.Stat(candidate); stErr == nil && !st.IsDir() {
-			return candidate
-		}
-	}
-	if appData := os.Getenv("LocalAppData"); appData != "" {
-		candidate := filepath.Join(appData, "rclone-winmgr", "rclone.exe")
-		if st, stErr := os.Stat(candidate); stErr == nil && !st.IsDir() {
-			return candidate
-		}
-	}
-	return "rclone"
-}
-
 func defaultConfigPath() string {
 	exe, err := os.Executable()
 	if err == nil {
@@ -207,8 +217,5 @@ func defaultConfigPath() string {
 			return candidate
 		}
 	}
-	if appData := os.Getenv("LocalAppData"); appData != "" {
-		return filepath.Join(appData, "rclone-winmgr", "mounts.json")
-	}
-	return "mounts.json"
+	return filepath.Join(defaultConfigDir(), "mounts.json")
 }

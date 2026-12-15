@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -69,6 +70,15 @@ type CoreStatsResponse struct {
 	TotalBytes   int64   `json:"totalBytes"`
 	Errors       int     `json:"errors"`
 	Transferring []any   `json:"transferring"`
+}
+
+// AboutResponse represents storage quota metrics returned by operations/about.
+type AboutResponse struct {
+	Total   *int64 `json:"total,omitempty"`
+	Used    *int64 `json:"used,omitempty"`
+	Trashed *int64 `json:"trashed,omitempty"`
+	Other   *int64 `json:"other,omitempty"`
+	Free    *int64 `json:"free,omitempty"`
 }
 
 // TransferredItem represents one completed or failed file transfer from core/transferred.
@@ -187,4 +197,17 @@ func (c *RCClient) CoreTransferred(ctx context.Context) ([]TransferredItem, erro
 // CoreQuit asks the rclone process to exit cleanly.
 func (c *RCClient) CoreQuit(ctx context.Context) error {
 	return c.call(ctx, "core/quit", nil, nil)
+}
+
+// OperationsAbout queries operations/about for the remote filesystem to inspect quota usage.
+func (c *RCClient) OperationsAbout(ctx context.Context, fsRemote string) (*AboutResponse, error) {
+	params := map[string]any{}
+	if strings.TrimSpace(fsRemote) != "" {
+		params["fs"] = strings.TrimSpace(fsRemote)
+	}
+	var out AboutResponse
+	if err := c.call(ctx, "operations/about", params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

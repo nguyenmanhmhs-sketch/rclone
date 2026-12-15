@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/unknwon/goconfig" //nolint:misspell
 	"golang.org/x/oauth2"
 )
@@ -33,6 +34,19 @@ type RcloneOneDriveRemote struct {
 	TenantURL     string `json:"tenantUrl,omitempty"`
 	TenantAPIVer  string `json:"tenantApiVersion,omitempty"`
 	AccessScopes  string `json:"accessScopes,omitempty"`
+}
+
+// RcloneMegaRemote holds the backend parameters for one [section] of type=mega in rclone.conf.
+type RcloneMegaRemote struct {
+	Name        string `json:"name"`
+	User        string `json:"user"`
+	PassPlain   string `json:"-"`
+	PassObscure string `json:"-"`
+	TwoFA       string `json:"-"`
+	SessionID   string `json:"-"`
+	MasterKey   string `json:"-"`
+	UseHTTPS    bool   `json:"useHttps,omitempty"`
+	HardDelete  bool   `json:"hardDelete,omitempty"`
 }
 
 // NormalizeRemoteSection trims trailing ':' from an rclone remote reference (e.g. "onedrive:" -> "onedrive").
@@ -367,5 +381,142 @@ func (s *RcloneConfStore) DeleteRemote(name string) error {
 		return nil
 	}
 	gc.DeleteSection(target)
+	return saveGoconfigAtomic(path, gc)
+}
+
+func readMegaRemoteFromSection(gc *goconfig.ConfigFile, section string) RcloneMegaRemote {
+	get := func(key string) string {
+		v, _ := gc.GetValue(section, key)
+		return strings.TrimSpace(v)
+	}
+	getBool := func(key string) bool {
+		return strings.EqualFold(get(key), "true")
+	}
+	return RcloneMegaRemote{
+		Name:        section,
+		User:        get("user"),
+		PassObscure: get("pass"),
+		TwoFA:       get("2fa"),
+		SessionID:   get("session_id"),
+		MasterKey:   get("master_key"),
+		UseHTTPS:    getBool("use_https"),
+		HardDelete:  getBool("hard_delete"),
+	}
+}
+
+// ListMegaRemotes returns every type=mega section found in rclone.conf.
+func (s *RcloneConfStore) ListMegaRemotes() ([]RcloneMegaRemote, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, gc, exists, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	if !exists || gc == nil {
+		return nil, nil
+	}
+
+	var out []RcloneMegaRemote
+	for _, sec := range gc.GetSectionList() {
+		if sec == goconfig.DEFAULT_SECTION {
+			continue
+		}
+		typ, _ := gc.GetValue(sec, "type")
+		if strings.EqualFold(strings.TrimSpace(typ), "mega") {
+			out = append(out, readMegaRemoteFromSection(gc, sec))
+		}
+	}
+	return out, nil
+}
+
+// UpsertMegaRemote creates or updates a [section] of type=mega in rclone.conf atomically.
+func (s *RcloneConfStore) UpsertMegaRemote(r RcloneMegaRemote) error {
+	name := NormalizeRemoteSection(r.Name)
+	if name == "" {
+		return errors.New("tên remote không được để trống")
+	}
+	user := strings.TrimSpace(r.User)
+	if user == "" {
+		return errors.New("email tài khoản MEGA không được để trống")
+	}
+	passObscured := strings.TrimSpace(r.PassObscure)
+	if passObscured == "" {
+		if r.PassPlain == "" {
+			return errors.New("mật khẩu MEGA không được để trống")
+		}
+		enc, err := obscure.Obscure(r.PassPlain)
+		if err != nil {
+			return fmt.Errorf("không mã hóa được mật khẩu MEGA: %w", err)
+		}
+		passObscured = enc
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	path, gc, _, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+
+	gc.SetValue(name, "type", "mega")
+	gc.SetValue(name, "user", user)
+	gc.SetValue(name, "pass", passObscured)
+
+	setOpt := func(key, val string) {
+		val = strings.TrimSpace(val)
+		if val != "" {
+			gc.SetValue(name, key, val)
+		} else {
+			gc.DeleteKey(name, key)
+		}
+	}
+	setBool := func(key string, val bool) {
+		if val {
+			gc.SetValue(name, key, "true")
+		} else {
+			gc.DeleteKey(name, key)
+		}
+	}
+
+	setOpt("2fa", r.TwoFA)
+	if strings.TrimSpace(r.SessionID) != "" {
+		gc.SetValue(name, "session_id", strings.TrimSpace(r.SessionID))
+	}
+	if strings.TrimSpace(r.MasterKey) != "" {
+		gc.SetValue(name, "master_key", strings.TrimSpace(r.MasterKey))
+	}
+	setBool("use_https", r.UseHTTPS)
+	setBool("hard_delete", r.HardDelete)
+
+	return saveGoconfigAtomic(path, gc)
+}
+
+// ClearMegaTwoFA deletes any one-time 2fa code from an existing type=mega section after login succeeds.
+func (s *RcloneConfStore) ClearMegaTwoFA(name string) error {
+	target := NormalizeRemoteSection(name)
+	if target == "" {
+		return errors.New("remote name is empty")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	path, gc, exists, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	if !exists || gc == nil {
+		return os.ErrNotExist
+	}
+	typ, err := gc.GetValue(target, "type")
+	if err != nil {
+		return os.ErrNotExist
+	}
+	if !strings.EqualFold(strings.TrimSpace(typ), "mega") {
+		return nil
+	}
+	gc.DeleteKey(target, "2fa")
 	return saveGoconfigAtomic(path, gc)
 }

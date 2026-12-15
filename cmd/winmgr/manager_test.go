@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -618,4 +619,101 @@ func TestMountRenameHideAndReorderNoRestartAndPersistence(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	_, _, after := mgr.Snapshot()
 	assert.LessOrEqual(t, after.Seq-before.Seq, uint64(1))
+}
+
+func TestBuildMountArgsAndConnectMegaMount(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	cfg, _, _ := mgr.Snapshot()
+
+	// BuildMountArgs must omit OneDrive-specific flags for Provider="mega".
+	megaMC := cfg.Mounts[0]
+	megaMC.Provider = "mega"
+	megaMC.RecycleBin = true
+	megaMC.NoVersions = true
+	megaMC.Delta = true
+	args, err := BuildMountArgs(megaMC, cfg.Manager, mgr.store.ResolvePath(), nil)
+	require.NoError(t, err)
+	assert.NotContains(t, args, "--onedrive-no-versions")
+	assert.NotContains(t, args, "--onedrive-delta")
+	assert.Contains(t, args, "--vfs-recycle-bin")
+
+	rcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer rcSrv.Close()
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		return NewRCClient(strings.TrimPrefix(rcSrv.URL, "http://"), "", "")
+	}
+
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) {
+		used := map[string]bool{}
+		for _, r := range reserved {
+			used[strings.ToUpper(r)] = true
+		}
+		var out []string
+		for _, cand := range []string{"M:", "N:", "P:"} {
+			if !used[cand] {
+				out = append(out, cand)
+			}
+		}
+		return out, nil
+	}
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		return newFakeProc(4501), nil
+	}
+
+	// Probe failure must roll back remote creation cleanly.
+	mgr.megaProbeFn = func(ctx context.Context, remote string) (*AboutResponse, error) {
+		return nil, errors.New("EACCESS invalid password")
+	}
+	_, err = mgr.ConnectMegaMount(context.Background(), MegaConnectRequest{
+		Email:       "fail@mega.test",
+		Password:    "wrong-pass",
+		DriveLetter: "M:",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sai email hoặc mật khẩu MEGA")
+	megasAfterFail, err := mgr.store.ListMegaRemotes()
+	require.NoError(t, err)
+	assert.Empty(t, megasAfterFail)
+
+	// Happy path populates quota, clears one-time 2FA, and mounts the drive.
+	total := int64(20 << 30)
+	used := int64(5 << 30)
+	free := int64(15 << 30)
+	mgr.megaProbeFn = func(ctx context.Context, remote string) (*AboutResponse, error) {
+		return &AboutResponse{Total: &total, Used: &used, Free: &free}, nil
+	}
+	rt, err := mgr.ConnectMegaMount(context.Background(), MegaConnectRequest{
+		Email:       "manh@mega.test",
+		Password:    "StrongPass#2026",
+		TwoFA:       "654321",
+		Label:       "MEGA Công việc",
+		DriveLetter: "M:",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, rt)
+	assert.Equal(t, "mega", rt.Config.Provider)
+	assert.Equal(t, "M:", rt.Config.DriveLetter)
+	assert.Equal(t, "MEGA Công việc", rt.Config.Label)
+	assert.Equal(t, "https://mega.nz/fm", rt.Config.WebURL)
+	require.NotNil(t, rt.Quota)
+	assert.Equal(t, 25, rt.Quota.Percent)
+
+	megasOK, err := mgr.store.ListMegaRemotes()
+	require.NoError(t, err)
+	require.Len(t, megasOK, 1)
+	assert.Empty(t, megasOK[0].TwoFA)
+
+	// Verify HealthChecker keeps StateStarting cleanly while RC reports "no VFS active" during mount startup.
+	noVFSSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"no VFS active and \"fs\" parameter not supplied"}`, http.StatusInternalServerError)
+	}))
+	defer noVFSSrv.Close()
+	hc := NewHealthChecker(false)
+	hc.StatPathFn = nil
+	res := hc.Check(context.Background(), rt.Config, NewRCClient(strings.TrimPrefix(noVFSSrv.URL, "http://"), "", ""))
+	assert.Equal(t, StateStarting, res.State)
+	assert.True(t, res.RCReachable)
+	assert.Empty(t, res.Reason)
 }
