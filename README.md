@@ -1,4 +1,90 @@
 <!-- markdownlint-disable-next-line first-line-heading no-inline-html -->
+<p align="center">
+  <img src="graphics/logo/logo_symbol/logo_symbol_color_128px.png" width="92" alt="rClone Cloud Drive logo">
+</p>
+
+<h1 align="center">rClone Cloud Drive</h1>
+
+<p align="center">
+  Ứng dụng gắn &amp; đồng bộ <strong>OneDrive Cá nhân, OneDrive Doanh nghiệp &amp; SharePoint Online</strong> thành ổ đĩa cục bộ trực tiếp trên <strong>Windows 10/11</strong> và <strong>Linux Mint / Ubuntu</strong> — giao diện trực quan dành cho mọi người dùng, không cần gõ dòng lệnh.
+</p>
+
+<p align="center">
+  <a href="https://github.com/nguyenmanhmhs-sketch/rclone/releases/latest"><strong>⬇ Tải bản cài đặt mới nhất (GitHub Releases)</strong></a> ·
+  <a href="#cài-đặt-nhanh">Cài đặt nhanh</a> ·
+  <a href="#tính-năng-cốt-lõi">Tính năng cốt lõi</a> ·
+  <a href="#hướng-dẫn-sử-dụng">Hướng dẫn sử dụng</a> ·
+  <a href="#lưu-ý-quan-trọng">Lưu ý quan trọng</a>
+</p>
+
+---
+
+## Tính năng cốt lõi
+
+- **Gắn OneDrive & SharePoint thành ổ đĩa thật**:
+  - Hỗ trợ đồng thời nhiều tài khoản Microsoft (**OneDrive Cá nhân `@outlook/gmail/live`** và **OneDrive Doanh nghiệp / SharePoint Online**).
+  - Duyệt cây thư viện SharePoint và gắn toàn bộ thư viện hoặc chỉ **1 thư mục con** bạn cần.
+  - Trên Windows gắn cố định ký tự ổ (`D:` – `Z:`, ví dụ `X:`, `Y:`, `Z:`); trên Linux Mint / Ubuntu gắn vào thư mục `~/CloudDrive/...` và tự ghim lên thanh bên trái trình quản lý tệp (*Nemo / Files*).
+- **Quản lý ổ đĩa linh hoạt theo thói quen cá nhân**:
+  - Sắp xếp thứ tự ưu tiên ổ đĩa (**Lên / Xuống** `↑` `↓`), **Ẩn** các ổ ít dùng (vẫn chạy nền bình thường), và **Đổi tên hiển thị** tùy thích.
+  - Bấm trực tiếp vào thẻ ổ đĩa để mở nhanh trình duyệt tệp hệ thống, theo dõi thanh dung lượng lưu trữ và nhật ký đồng bộ gần đây (*Vừa đồng bộ xong / Tệp đang chờ*).
+- **An toàn dữ liệu 2 lớp**:
+  - Xóa tệp trên ổ đám mây mặc định đưa vào **Thùng rác Windows / Linux** đồng thời giữ bản sao trên **Thùng rác Online** của Microsoft (tắt hoàn toàn xóa vĩnh viễn ngoài ý muốn).
+  - Tự động chờ xả hàng đợi tải lên trước khi tạm tháo ổ hoặc thoát ứng dụng.
+- **Tích hợp tiện ích & Song ngữ Việt / Anh**:
+  - Menu chuột phải trong Windows Explorer để lấy **liên kết chia sẻ OneDrive/SharePoint** nhanh (Chỉ xem / Cho phép sửa / Công khai) và **Xóa an toàn**.
+  - Chuyển đổi giao diện **Tiếng Việt / English** và chế độ **Sáng / Tối** ngay trên thanh trên cùng.
+- **Tự động kiểm tra & cập nhật trọn gói**: Tự kiểm tra bản phát hành mới từ GitHub Releases, đối chiếu `SHA256SUMS.txt` và nâng cấp giữ nguyên toàn bộ tài khoản cùng danh sách ổ đĩa đã gắn.
+
+---
+
+## Cài đặt nhanh
+
+Tải bản cài đặt mới nhất tại trang **[GitHub Releases](https://github.com/nguyenmanhmhs-sketch/rclone/releases/latest)**:
+
+### 1. Windows 10 / 11 (x64)
+1. Tải tệp **`rClone.Cloud.Drive.Setup.exe`**.
+2. Nhấp đúp để chạy và bấm **Cài đặt ngay**.
+   - Bộ cài đã đóng gói sẵn `rClone Cloud Drive`, nhân đồng bộ và trình cài đặt **WinFsp**. Nếu máy chưa có WinFsp, bộ cài sẽ xin quyền Admin (UAC) 1 lần để tự cài ngầm.
+   - Nếu nâng cấp từ bản cũ, toàn bộ tài khoản Microsoft và ký tự ổ đĩa (`X:`, `Y:`, `Z:`...) được giữ nguyên 100%.
+
+### 2. Linux Mint / Ubuntu (x64)
+1. Tải tệp **`rclone-cloud-drive_1.0.0_amd64.deb`** (hoặc bản mới hơn).
+2. **Nhấp đúp trực tiếp** vào file `.deb` để mở bằng *Software Install / GDebi / App Center* rồi bấm **Install** (hoặc chạy `sudo apt install ./rclone-cloud-drive_*_amd64.deb`).
+3. Hệ thống tự cài đủ phụ thuộc `fuse3`, tạo biểu tượng **rClone Cloud Drive** trong Menu Ứng dụng và tự khởi động nền khi đăng nhập.
+
+---
+
+## Hướng dẫn sử dụng
+
+1. **Đăng nhập tài khoản Microsoft**:
+   - Mở **rClone Cloud Drive** → vào mục **Ổ đĩa & SharePoint** → bấm **+ Thêm tài khoản Microsoft**.
+   - Trình duyệt tự mở trang đăng nhập chính thức của Microsoft (hỗ trợ cả tài khoản cá nhân lẫn doanh nghiệp). Chọn tài khoản & cấp quyền xong, quay lại ứng dụng sẽ tự hiện danh sách ổ đĩa và SharePoint bạn có quyền truy cập.
+2. **Gắn ổ đĩa làm việc**:
+   - Bấm **+ Gắn làm ổ đĩa** (hoặc **Xem thư viện tài liệu** với trang SharePoint, hoặc **Chọn thư mục con**).
+   - Ứng dụng tự chọn sẵn chữ cái ổ còn trống trên Windows (hoặc thư mục `~/CloudDrive/...` trên Linux) và bật ổ ngay lập tức.
+3. **Tùy chỉnh theo nhu cầu**:
+   - Trên **Trang chủ**, bấm nút **Đổi chữ cái** (Windows) để gán cố định chữ cái `D:`–`Z:` vĩnh viễn tới khi bạn muốn đổi.
+   - Dùng các nút **`↑` / `↓` / `Ẩn` / `Đổi tên`** để sắp xếp và cá nhân hóa danh sách ổ đĩa; bấm vào thẻ ổ đĩa hoặc nút **Mở** để duyệt tệp.
+4. **Cập nhật phiên bản mới**:
+   - Khi có bản mới trên GitHub Releases, thanh thông báo sẽ xuất hiện ở Trang chủ (hoặc vào **Cài đặt ⚙ → Kiểm tra & Cập nhật ứng dụng**) để bấm tải và nâng cấp trọn gói.
+
+---
+
+## Lưu ý quan trọng
+
+- **Kết nối & bảo mật**: Ứng dụng kết nối trực tiếp tới Microsoft Graph / OneDrive bằng tài khoản của chính bạn; mọi cấu hình & token được lưu cục bộ trên máy cá nhân (`%LOCALAPPDATA%\rclone-winmgr` trên Windows hoặc `~/.config/rclone-cloud-drive` trên Linux).
+- **Quản lý dung lượng đệm cục bộ**: Tệp mở/chỉnh sửa gần đây được lưu đệm để mở nhanh hơn (mặc định tối đa `20 GB`, có thể điều chỉnh từ `5 GB` – `100 GB` trong **Cài đặt ⚙**).
+- **Tránh tắt nóng khi đang tải lên**: Nếu vừa lưu nhiều tệp lớn vào ổ đám mây, hãy nhìn trạng thái ở **Trang chủ / Hoạt động** hoặc chọn **Thoát ứng dụng** ở menu khay hệ thống để ứng dụng xả nốt hàng đợi tải lên trước khi tắt máy.
+
+---
+
+<details>
+<summary><strong>Thông tin dự án nền tảng (Upstream Rclone CLI &amp; Licenses)</strong></summary>
+
+Dự án này được phát triển trên nền mã nguồn mở [Rclone](https://rclone.org) (giấy phép MIT, xem tệp [COPYING](/COPYING)). Dưới đây là thông tin gốc của Rclone CLI:
+
+<!-- markdownlint-disable-next-line first-line-heading no-inline-html -->
 [<img src="https://rclone.org/img/logo_on_light__horizontal_color.svg" width="50%" alt="rclone logo">](https://rclone.org/#gh-light-mode-only)
 <!-- markdownlint-disable-next-line no-inline-html -->
 [<img src="https://rclone.org/img/logo_on_dark__horizontal_color.svg" width="50%" alt="rclone logo">](https://rclone.org/#gh-dark-mode-only)
@@ -207,3 +293,5 @@ Please see the [rclone website](https://rclone.org/) for:
 
 This is free software under the terms of the MIT license (check the
 [COPYING file](/COPYING) included in this package).
+
+</details>
