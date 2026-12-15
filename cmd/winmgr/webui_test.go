@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -257,4 +258,167 @@ func TestPKCEAuthManagerStateValidation(t *testing.T) {
 	require.NotNil(t, status)
 	assert.Empty(t, status.State)
 	assert.Empty(t, status.CodeVerifier)
+}
+
+func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
+	mgr, _, servers := newTestManagerFixture(t)
+	sec := NewSecurityManager("127.0.0.1:5588", time.Hour, 30*time.Second)
+	wui := NewWebUI(mgr, sec, nil, nil)
+	h := wui.Handler()
+	cookies, sessTok, csrfTok := pairDashboardTestClient(t, h, sec)
+
+	mockMS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"api-acc","refresh_token":"api-ref","token_type":"Bearer","expires_in":3600}`))
+		case "/me":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"u-web","displayName":"Web User","mail":"webuser@contoso.com"}`))
+		case "/me/drives":
+			_, _ = w.Write([]byte(`{"value":[{"id":"od-web","name":"OneDrive","driveType":"business","quota":{"used":400,"total":1000,"remaining":600}}]}`))
+		case "/me/drive":
+			_, _ = w.Write([]byte(`{"id":"od-web","name":"OneDrive","driveType":"business"}`))
+		case "/me/followedSites":
+			_, _ = w.Write([]byte(`{"value":[{"id":"s1","name":"Ops","displayName":"Operations","webUrl":"https://contoso.sharepoint.com/sites/Ops"}]}`))
+		case "/sites":
+			_, _ = w.Write([]byte(`{"value":[{"id":"s1","name":"Ops","displayName":"Operations","webUrl":"https://contoso.sharepoint.com/sites/Ops"}]}`))
+		case "/sites/s1/drives":
+			_, _ = w.Write([]byte(`{"value":[{"id":"lib-ops","name":"Shared Documents","driveType":"documentLibrary","webUrl":"https://contoso.sharepoint.com/sites/Ops/Shared%20Documents"}]}`))
+		case "/drives/lib-ops/root/children":
+			_, _ = w.Write([]byte(`{"value":[{"id":"f-2026","name":"2026","folder":{"childCount":2}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockMS.Close()
+	mgr.graph.authBaseURL = mockMS.URL
+	mgr.graph.graphBaseURL = mockMS.URL
+	mgr.auth.openURLFn = func(string) error { return nil }
+
+	zProc := newFakeProc(3003)
+	oldStarter := mgr.processStarter
+	mgr.processStarter = func(c context.Context, bin string, args []string) (MountProcess, error) {
+		for _, a := range args {
+			if a == "Z:" {
+				return zProc, nil
+			}
+		}
+		return oldStarter(c, bin, args)
+	}
+	zSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"fs":"z","inUse":0,"diskCache":{"bytesUsed":0,"files":0,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+		case "/core/quit":
+			_ = zProc.Kill()
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer zSrv.Close()
+	oldFactory := mgr.rcFactory
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		if _, ok := servers[mc.ID]; ok {
+			return oldFactory(mc, mgrCfg)
+		}
+		return &RCClient{baseURL: zSrv.URL, httpCli: zSrv.Client()}
+	}
+
+	authedReq := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:5588"+target, strings.NewReader(body))
+		req.Host = "127.0.0.1:5588"
+		req.Header.Set("Origin", "http://127.0.0.1:5588")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		req.Header.Set(sessionHeaderName, sessTok)
+		if method != http.MethodGet {
+			req.Header.Set(csrfHeaderName, csrfTok)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unauthenticated request to /api/accounts must fail with 401.
+	unauthReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5588/api/accounts", nil)
+	unauthReq.Host = "127.0.0.1:5588"
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	assert.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+	// Start interactive browser OAuth flow cleanly.
+	rec := authedReq(http.MethodPost, "/api/oauth/login/start", `{"mode":"default","redirectUri":"http://127.0.0.1:0/"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var ch PKCEChallenge
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ch))
+	assert.True(t, ch.BrowserOpened)
+
+	u, err := url.Parse(ch.AuthorizeURL)
+	require.NoError(t, err)
+	cbResp, err := http.Get(ch.RedirectURI + "?code=c123&state=" + url.QueryEscape(u.Query().Get("state")))
+	require.NoError(t, err)
+	_ = cbResp.Body.Close()
+	assert.Equal(t, http.StatusOK, cbResp.StatusCode)
+
+	// List accounts -> Web User appears without exposing tokens.
+	rec = authedReq(http.MethodGet, "/api/accounts", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "api-acc")
+	assert.NotContains(t, rec.Body.String(), "api-ref")
+	var accOut struct {
+		Accounts []AccountSnapshot `json:"accounts"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &accOut))
+	var accID string
+	for _, a := range accOut.Accounts {
+		if a.Email == "webuser@contoso.com" {
+			accID = a.ID
+		}
+	}
+	require.NotEmpty(t, accID)
+
+	// Discover drives & sites, site libraries, folders, and free drive letters.
+	rec = authedReq(http.MethodGet, "/api/accounts/"+accID+"/discover", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "Operations")
+
+	rec = authedReq(http.MethodGet, "/api/accounts/"+accID+"/sites/s1/drives", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "lib-ops")
+
+	rec = authedReq(http.MethodGet, "/api/accounts/"+accID+"/drives/lib-ops/folders", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "f-2026")
+
+	rec = authedReq(http.MethodGet, "/api/drives/available", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "Z:")
+
+	// Attach Z: via /api/mounts/attach and remove via /api/mounts/{id}/remove.
+	attachBody, _ := json.Marshal(AttachMountRequest{
+		AccountID:   accID,
+		Label:       "Ops Library",
+		DriveLetter: "Z:",
+		DriveID:     "lib-ops",
+		DriveType:   "documentLibrary",
+		WebURL:      "https://contoso.sharepoint.com/sites/Ops/Shared%20Documents",
+	})
+	rec = authedReq(http.MethodPost, "/api/mounts/attach", string(attachBody))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var attachOut struct {
+		Mount MountRuntime `json:"mount"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &attachOut))
+	require.NotEmpty(t, attachOut.Mount.Config.ID)
+
+	rec = authedReq(http.MethodPost, "/api/mounts/"+attachOut.Mount.Config.ID+"/remove", `{}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// Disconnect account cleanly.
+	rec = authedReq(http.MethodPost, "/api/accounts/"+accID+"/disconnect", `{}`)
+	require.Equal(t, http.StatusOK, rec.Code)
 }

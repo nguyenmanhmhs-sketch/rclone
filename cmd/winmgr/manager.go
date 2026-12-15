@@ -8,11 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/oauth2"
 )
 
 const (
@@ -97,12 +100,17 @@ type Manager struct {
 	supportedFlags map[string]bool
 	checker        *HealthChecker
 	auth           *PKCEAuthManager
+	store          *RcloneConfStore
+	graph          *GraphClient
+	accounts       *AccountRegistry
 	seq            uint64
 	subs           map[chan uint64]struct{}
 	dedup          map[string]time.Time
 	rcUser         string
 	rcPass         string
+	syncingAcc     atomic.Bool
 
+	freeDrivesFn   func([]string) ([]string, error)
 	rcFactory      func(cfg MountConfig, mgr ManagerConfig) *RCClient
 	processStarter func(ctx context.Context, rclonePath string, args []string) (MountProcess, error)
 	nowFn          func() time.Time
@@ -119,6 +127,12 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 	cfgCopy := *cfg
 	cfgCopy.Mounts = append([]MountConfig(nil), cfg.Mounts...)
 
+	store := NewRcloneConfStore(rcloneConfPath, rclonePath)
+	graph := NewGraphClient()
+	accounts := NewAccountRegistry(graph, store)
+	authMgr := NewPKCEAuthManager(rclonePath, store.ResolvePath())
+	authMgr.graph = graph
+
 	var m *Manager
 	m = &Manager{
 		configPath:     configPath,
@@ -128,9 +142,13 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 		mounts:         make(map[string]*MountRuntime, len(cfg.Mounts)),
 		order:          make([]string, 0, len(cfg.Mounts)),
 		checker:        NewHealthChecker(false),
-		auth:           NewPKCEAuthManager(rclonePath, rcloneConfPath),
+		auth:           authMgr,
+		store:          store,
+		graph:          graph,
+		accounts:       accounts,
 		subs:           make(map[chan uint64]struct{}),
 		dedup:          make(map[string]time.Time),
+		freeDrivesFn:   ListFreeDriveLetters,
 		nowFn:          time.Now,
 		rcFactory: func(mc MountConfig, mgr ManagerConfig) *RCClient {
 			return NewRCClient(mc.RCAddr, m.rcUser, m.rcPass)
@@ -144,17 +162,23 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 			return &osMountProcess{cmd: cmd}, nil
 		},
 	}
+	authMgr.onChangeFn = m.BumpSeq
+	authMgr.onCompleteFn = m.handleOAuthCompleted
 	if err := m.ensureRCCredentialsLocked(); err != nil {
 		return nil, err
 	}
+	initialList := make([]MountRuntime, 0, len(cfgCopy.Mounts))
 	for _, mc := range cfgCopy.Mounts {
-		m.order = append(m.order, mc.ID)
-		m.mounts[mc.ID] = &MountRuntime{
+		rt := &MountRuntime{
 			Config: mc,
 			State:  StateStopped,
 			rc:     m.rcFactory(mc, cfgCopy.Manager),
 		}
+		m.order = append(m.order, mc.ID)
+		m.mounts[mc.ID] = rt
+		initialList = append(initialList, *rt)
 	}
+	m.accounts.InitLocal(initialList)
 	return m, nil
 }
 
@@ -755,7 +779,9 @@ func (m *Manager) UpdateConfig(expectedVersion int, newCfg *Config) (*Config, er
 	for _, mc := range reloaded.Mounts {
 		nextOrder = append(nextOrder, mc.ID)
 		if existing, ok := m.mounts[mc.ID]; ok {
-			existing.NeedsRestart = existing.State != StateStopped
+			if existing.State != StateStopped && existing.Config != mc {
+				existing.NeedsRestart = true
+			}
 			existing.Config = mc
 			existing.rc = m.rcFactory(mc, m.cfg.Manager)
 			nextMounts[mc.ID] = existing
@@ -816,4 +842,566 @@ func nextBackoff(cur time.Duration) time.Duration {
 		return maxBackoff
 	}
 	return nxt
+}
+
+// BumpSeq increments the snapshot sequence counter and notifies SSE listeners.
+func (m *Manager) BumpSeq() {
+	m.mu.Lock()
+	m.notifyLocked()
+	m.mu.Unlock()
+}
+
+func (m *Manager) handleOAuthCompleted(ctx context.Context, ch *PKCEChallenge, tok *oauth2.Token, user GraphUser, drives []CloudDriveItem, avatar []byte, avatarCT string) (AccountSnapshot, error) {
+	_, mounts, _ := m.Snapshot()
+	snap := m.accounts.RegisterAuthenticatedAccount(
+		ctx, tok, user, drives, avatar, avatarCT,
+		ch.clientID, ch.clientSecret, ch.region, ch.tenant, ch.usePKCE, ch.minimal,
+		ch.Remote, mounts,
+	)
+
+	if tokenJSON, err := EncodeOAuth2Token(tok); err == nil {
+		remotesToRefresh := append([]string(nil), snap.Remotes...)
+		if ch.Remote != "" && !sliceContainsFold(remotesToRefresh, NormalizeRemoteSection(ch.Remote)) {
+			remotesToRefresh = append(remotesToRefresh, NormalizeRemoteSection(ch.Remote))
+		}
+		for _, rem := range remotesToRefresh {
+			if m.store.HasRemote(rem) {
+				_ = m.store.UpdateRemoteToken(rem, tokenJSON)
+			}
+		}
+	}
+
+	// Restart any mounts tied to this account that failed or need auth.
+	_, mountsAfter, _ := m.Snapshot()
+	for _, rt := range mountsAfter {
+		isTarget := sliceContainsFold(snap.MountIDs, rt.Config.ID) ||
+			(ch.Remote != "" && strings.EqualFold(NormalizeRemoteSection(rt.Config.Remote), NormalizeRemoteSection(ch.Remote)))
+		if !isTarget {
+			continue
+		}
+		if rt.State == StateNeedsAuth || rt.State == StateFailed || rt.State == StateBackoff {
+			id := rt.Config.ID
+			go func() {
+				stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = m.StopMount(stopCtx, id, false)
+				cancelStop()
+				_ = m.StartMount(context.Background(), id)
+			}()
+		}
+	}
+	m.BumpSeq()
+	return snap, nil
+}
+
+// Accounts returns UI-safe snapshots of connected Microsoft accounts, optionally hydrating from Graph.
+func (m *Manager) Accounts(ctx context.Context, syncNow bool) []AccountSnapshot {
+	_, mounts, _ := m.Snapshot()
+	if syncNow {
+		m.accounts.SyncAccounts(ctx, mounts)
+	}
+	return m.accounts.List(mounts)
+}
+
+// HydrateAccountsBackground kicks off non-blocking Microsoft Graph hydration once per unhydrated set.
+func (m *Manager) HydrateAccountsBackground() {
+	if !m.syncingAcc.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.syncingAcc.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, mounts, _ := m.Snapshot()
+		m.accounts.SyncAccounts(ctx, mounts)
+		m.BumpSeq()
+	}()
+}
+
+// AccountDiscoveryResponse bundles discoverable OneDrive drives and SharePoint sites for one account.
+type AccountDiscoveryResponse struct {
+	Account        AccountSnapshot     `json:"account"`
+	MyDrives       []CloudDriveItem    `json:"myDrives,omitempty"`
+	Sites          []SharePointSiteItem `json:"sites,omitempty"`
+	ResolvedSite   *SharePointSiteItem `json:"resolvedSite,omitempty"`
+	ResolvedDrives []CloudDriveItem    `json:"resolvedDrives,omitempty"`
+}
+
+func (m *Manager) annotateMountedDrives(drives []CloudDriveItem) []CloudDriveItem {
+	_, runtimes, _ := m.Snapshot()
+	type mountHit struct {
+		driveLetter string
+		mountID     string
+		enabled     bool
+	}
+	byKey := make(map[string]mountHit)
+	byDriveID := make(map[string]mountHit)
+
+	remotes, err := m.store.ListOneDriveRemotes()
+	if err == nil {
+		remByName := make(map[string]RcloneOneDriveRemote, len(remotes))
+		for _, r := range remotes {
+			remByName[strings.ToLower(r.Name)] = r
+		}
+		for _, rt := range runtimes {
+			remName := strings.ToLower(NormalizeRemoteSection(rt.Config.Remote))
+			if r, ok := remByName[remName]; ok && r.DriveID != "" {
+				hit := mountHit{
+					driveLetter: rt.Config.DriveLetter,
+					mountID:     rt.Config.ID,
+					enabled:     rt.State != StateStopped,
+				}
+				byKey[r.DriveID+"|"+r.RootFolderID] = hit
+				if r.RootFolderID == "" {
+					byDriveID[r.DriveID] = hit
+				}
+			}
+		}
+	}
+
+	out := make([]CloudDriveItem, len(drives))
+	for i, d := range drives {
+		out[i] = d
+		if hit, ok := byKey[d.ID+"|"]; ok {
+			out[i].MountedDrive = hit.driveLetter
+			out[i].MountID = hit.mountID
+			out[i].Enabled = hit.enabled
+		} else if hit, ok := byDriveID[d.ID]; ok {
+			out[i].MountedDrive = hit.driveLetter
+			out[i].MountID = hit.mountID
+			out[i].Enabled = hit.enabled
+		}
+	}
+	return out
+}
+
+// DiscoverAccount lists the account's OneDrive drives and SharePoint sites (or resolves one SharePoint URL).
+func (m *Manager) DiscoverAccount(ctx context.Context, accountID, query, siteURL string) (*AccountDiscoveryResponse, error) {
+	ts, _, snap, remMeta, err := m.accounts.GetTokenAndCredentials(accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(siteURL) != "" {
+		site, drives, err := m.graph.ResolveSharePointSiteByURL(ctx, ts, remMeta.Region, siteURL)
+		if err != nil {
+			return nil, err
+		}
+		return &AccountDiscoveryResponse{
+			Account:        snap,
+			ResolvedSite:   site,
+			ResolvedDrives: m.annotateMountedDrives(drives),
+		}, nil
+	}
+
+	myDrives, drivesErr := m.graph.GetMyDrives(ctx, ts, remMeta.Region)
+	sites, sitesErr := m.graph.DiscoverSharePointSites(ctx, ts, remMeta.Region, query)
+	if drivesErr != nil && sitesErr != nil {
+		return nil, drivesErr
+	}
+	return &AccountDiscoveryResponse{
+		Account:  snap,
+		MyDrives: m.annotateMountedDrives(myDrives),
+		Sites:    sites,
+	}, nil
+}
+
+// ListSiteDrives lists document libraries inside one SharePoint site with current mount annotations.
+func (m *Manager) ListSiteDrives(ctx context.Context, accountID, siteID, siteName string) ([]CloudDriveItem, error) {
+	ts, _, _, remMeta, err := m.accounts.GetTokenAndCredentials(accountID)
+	if err != nil {
+		return nil, err
+	}
+	drives, err := m.graph.ListSiteDrives(ctx, ts, remMeta.Region, siteID, siteName)
+	if err != nil {
+		return nil, err
+	}
+	return m.annotateMountedDrives(drives), nil
+}
+
+// ListDriveFolders lists immediate subfolders inside a OneDrive or SharePoint document library.
+func (m *Manager) ListDriveFolders(ctx context.Context, accountID, driveID, parentItemID string) ([]CloudFolderItem, error) {
+	ts, _, _, remMeta, err := m.accounts.GetTokenAndCredentials(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return m.graph.ListDriveFolders(ctx, ts, remMeta.Region, driveID, parentItemID)
+}
+
+// AvailableDriveLetters returns free OS drive letters excluding reserved system drives and configured mounts.
+func (m *Manager) AvailableDriveLetters() ([]string, error) {
+	cfg, _, _ := m.Snapshot()
+	reserved := make([]string, 0, len(cfg.Mounts))
+	for _, mc := range cfg.Mounts {
+		reserved = append(reserved, mc.DriveLetter)
+	}
+	fn := m.freeDrivesFn
+	if fn == nil {
+		fn = ListFreeDriveLetters
+	}
+	return fn(reserved)
+}
+
+// AttachMountRequest describes a user-initiated request to mount an OneDrive or SharePoint library.
+type AttachMountRequest struct {
+	AccountID    string `json:"accountId"`
+	Label        string `json:"label"`
+	DriveLetter  string `json:"driveLetter"`
+	DriveID      string `json:"driveId"`
+	DriveType    string `json:"driveType"`
+	RootFolderID string `json:"rootFolderId,omitempty"`
+	WebURL       string `json:"webUrl,omitempty"`
+	Enabled      *bool  `json:"enabled,omitempty"`
+	IgnoreSize   *bool  `json:"ignoreSize,omitempty"`
+}
+
+func normalizeDriveLetterInput(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.TrimRight(s, `\/`)
+	if len(s) == 1 && s[0] >= 'A' && s[0] <= 'Z' {
+		s += ":"
+	}
+	return s
+}
+
+func nextFreeLoopbackRC(cfg Config) (string, error) {
+	used := map[string]bool{cfg.Manager.ListenAddr: true}
+	for _, mc := range cfg.Mounts {
+		used[mc.RCAddr] = true
+	}
+	for port := 5572; port < 5699; port++ {
+		cand := "127.0.0.1:" + strconv.Itoa(port)
+		if !used[cand] {
+			return cand, nil
+		}
+	}
+	return "", errors.New("không còn cổng RC nội bộ trống")
+}
+
+func makeUniqueSlug(base string, used map[string]bool, fallback string) string {
+	var b strings.Builder
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			if b.Len() == 0 && (c == '-' || c == '_') {
+				continue
+			}
+			b.WriteByte(c)
+		} else if b.Len() > 0 {
+			b.WriteByte('_')
+		}
+	}
+	slug := strings.Trim(b.String(), "_-")
+	if slug == "" {
+		slug = fallback
+	}
+	if len(slug) > 26 {
+		slug = slug[:26]
+	}
+	cand := slug
+	for n := 2; used[cand]; n++ {
+		cand = fmt.Sprintf("%s_%d", slug, n)
+		if len(cand) > 32 {
+			cand = cand[:32]
+		}
+	}
+	return cand
+}
+
+// AttachCloudDrive provisions a new remote section in rclone.conf, updates mounts.json safely, and mounts the drive.
+func (m *Manager) AttachCloudDrive(ctx context.Context, req AttachMountRequest) (*MountRuntime, error) {
+	if strings.TrimSpace(req.AccountID) == "" {
+		return nil, errors.New("vui lòng chọn tài khoản Microsoft")
+	}
+	if strings.TrimSpace(req.DriveID) == "" {
+		return nil, errors.New("vui lòng chọn ổ OneDrive hoặc thư viện SharePoint")
+	}
+
+	_, tok, accSnap, remMeta, err := m.accounts.GetTokenAndCredentials(req.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	tokenJSON, err := EncodeOAuth2Token(tok)
+	if err != nil {
+		return nil, err
+	}
+
+	freeLetters, err := m.AvailableDriveLetters()
+	if err != nil {
+		return nil, err
+	}
+	dl := normalizeDriveLetterInput(req.DriveLetter)
+	if dl == "" {
+		if len(freeLetters) == 0 {
+			return nil, errors.New("không còn ký tự ổ đĩa trống trên máy")
+		}
+		dl = freeLetters[0]
+	}
+	if !sliceContainsFold(freeLetters, dl) {
+		return nil, fmt.Errorf("ký tự ổ %s đang được sử dụng hoặc không hợp lệ", dl)
+	}
+
+	cfg, _, _ := m.Snapshot()
+	usedIDs := make(map[string]bool, len(cfg.Mounts))
+	for _, mc := range cfg.Mounts {
+		usedIDs[mc.ID] = true
+	}
+	baseID := strings.ToLower(strings.TrimSuffix(dl, ":"))
+	mountID := makeUniqueSlug(baseID, usedIDs, "drive")
+
+	usedRemotes := make(map[string]bool)
+	if remotes, listErr := m.store.ListOneDriveRemotes(); listErr == nil {
+		for _, r := range remotes {
+			usedRemotes[strings.ToLower(r.Name)] = true
+		}
+	}
+	for _, mc := range cfg.Mounts {
+		usedRemotes[strings.ToLower(NormalizeRemoteSection(mc.Remote))] = true
+	}
+	remSlug := makeUniqueSlug("od_"+strings.TrimSuffix(mountID, "_")+ "_" + strings.Split(accSnap.Email, "@")[0], usedRemotes, "od_"+mountID)
+	for n := 2; usedRemotes[strings.ToLower(remSlug)] || m.store.HasRemote(remSlug); n++ {
+		remSlug = fmt.Sprintf("od_%s_%d", mountID, n)
+	}
+
+	rcAddr, err := nextFreeLoopbackRC(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = "Cloud Drive " + dl
+	}
+	driveType := strings.TrimSpace(req.DriveType)
+	if driveType == "" {
+		driveType = "business"
+	}
+	isSharePoint := strings.EqualFold(driveType, "documentLibrary") ||
+		strings.Contains(strings.ToLower(req.WebURL), ".sharepoint.com/sites/") ||
+		strings.Contains(strings.ToLower(req.WebURL), ".sharepoint.com/teams/")
+
+	ignoreFlag := isSharePoint
+	if req.IgnoreSize != nil {
+		ignoreFlag = *req.IgnoreSize
+	}
+	transfers, checkers := 4, 8
+	if isSharePoint {
+		transfers, checkers = 2, 4
+	}
+	autoStart := true
+	if req.Enabled != nil {
+		autoStart = *req.Enabled
+	}
+
+	baseDir := filepath.Dir(m.configPath)
+	if baseDir == "" || baseDir == "." {
+		baseDir = os.TempDir()
+	}
+
+	remoteCfg := RcloneOneDriveRemote{
+		Name:          remSlug,
+		TokenJSON:     tokenJSON,
+		DriveID:       strings.TrimSpace(req.DriveID),
+		DriveType:     driveType,
+		RootFolderID:  strings.TrimSpace(req.RootFolderID),
+		Region:        remMeta.Region,
+		ClientID:      remMeta.ClientID,
+		ClientSecret:  remMeta.ClientSecret,
+		UsePKCE:       remMeta.UsePKCE,
+		MinimalScopes: remMeta.MinimalScopes,
+		Tenant:        remMeta.Tenant,
+	}
+	if err := m.store.UpsertOneDriveRemote(remoteCfg); err != nil {
+		return nil, fmt.Errorf("không lưu được remote vào rclone.conf: %w", err)
+	}
+
+	newMC := MountConfig{
+		ID:                 mountID,
+		Label:              label,
+		Remote:             remSlug + ":",
+		DriveLetter:        dl,
+		AccountEmail:       accSnap.Email,
+		WebURL:             strings.TrimSpace(req.WebURL),
+		Enabled:            autoStart,
+		RCAddr:             rcAddr,
+		CacheDir:           filepath.Join(baseDir, "cache", mountID),
+		LogFile:            filepath.Join(baseDir, "logs", mountID+".log"),
+		LogLevel:           "NOTICE",
+		LogMaxSize:         "10M",
+		LogMaxBackups:      3,
+		LogUTF8BOM:         true,
+		CacheMode:          "full",
+		CacheMaxSize:       "20G",
+		CacheMaxAge:        "72h",
+		CachePollInterval:  "1m",
+		WriteBack:          "5s",
+		WriteBackMaxTries:  10,
+		RecycleBin:         true,
+		NoVersions:         false,
+		HardDelete:         false,
+		Delta:              false,
+		IgnoreSize:         ignoreFlag,
+		IgnoreChecksum:     ignoreFlag,
+		Transfers:          transfers,
+		Checkers:           checkers,
+		TPSLimit:           10,
+		TPSLimitBurst:      20,
+		ConTimeout:         "30s",
+		Timeout:            "5m",
+		DirCacheTime:       "30s",
+		PollInterval:       "10s",
+		AttrTimeout:        "1s",
+		ReadChunkSize:      "32M",
+		ReadChunkSizeLimit: "1G",
+		LowLevelRetries:    20,
+		RetriesSleep:       "30s",
+	}
+
+	cfg.Mounts = append(cfg.Mounts, newMC)
+	if _, err := m.UpdateConfig(cfg.Version, &cfg); err != nil {
+		_ = m.store.DeleteRemote(remSlug)
+		return nil, err
+	}
+
+	m.accounts.mu.Lock()
+	if rec, ok := m.accounts.accounts[req.AccountID]; ok {
+		addUniqueString(&rec.snapshot.Remotes, remSlug)
+		addUniqueString(&rec.snapshot.MountIDs, mountID)
+	}
+	m.accounts.mu.Unlock()
+
+	if err := m.StartMount(ctx, mountID); err != nil {
+		return nil, err
+	}
+	_, runtimes, _ := m.Snapshot()
+	m.accounts.mu.Lock()
+	m.accounts.refreshDerivedStatusesLocked(runtimes)
+	m.accounts.mu.Unlock()
+	m.BumpSeq()
+
+	for i := range runtimes {
+		if runtimes[i].Config.ID == mountID {
+			cp := runtimes[i]
+			return &cp, nil
+		}
+	}
+	return &MountRuntime{Config: newMC, State: StateStarting}, nil
+}
+
+// RemoveMount gracefully unmounts one drive, removes it from mounts.json, and optionally deletes its remote & cache.
+func (m *Manager) RemoveMount(ctx context.Context, mountID string, force, deleteRemote, clearCache bool) error {
+	m.mu.RLock()
+	rt, ok := m.mounts[mountID]
+	if !ok {
+		m.mu.RUnlock()
+		return fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
+	}
+	remName := NormalizeRemoteSection(rt.Config.Remote)
+	cacheDir := strings.TrimSpace(rt.Config.CacheDir)
+	m.mu.RUnlock()
+
+	if err := m.StopMount(ctx, mountID, force); err != nil {
+		return err
+	}
+
+	cfg, _, _ := m.Snapshot()
+	remaining := make([]MountConfig, 0, len(cfg.Mounts))
+	remoteStillUsed := false
+	for _, mc := range cfg.Mounts {
+		if mc.ID == mountID {
+			continue
+		}
+		remaining = append(remaining, mc)
+		if strings.EqualFold(NormalizeRemoteSection(mc.Remote), remName) {
+			remoteStillUsed = true
+		}
+	}
+	cfg.Mounts = remaining
+	if _, err := m.UpdateConfig(cfg.Version, &cfg); err != nil {
+		return err
+	}
+
+	if deleteRemote && !remoteStillUsed && remName != "" {
+		_ = m.store.DeleteRemote(remName)
+	}
+	if clearCache && cacheDir != "" {
+		_ = os.RemoveAll(cacheDir)
+	}
+
+	_, runtimes, _ := m.Snapshot()
+	m.accounts.mu.Lock()
+	for _, rec := range m.accounts.accounts {
+		if !remoteStillUsed {
+			filteredRem := make([]string, 0, len(rec.snapshot.Remotes))
+			for _, r := range rec.snapshot.Remotes {
+				if !strings.EqualFold(r, remName) {
+					filteredRem = append(filteredRem, r)
+				}
+			}
+			rec.snapshot.Remotes = filteredRem
+		}
+	}
+	m.accounts.refreshDerivedStatusesLocked(runtimes)
+	m.accounts.mu.Unlock()
+	m.BumpSeq()
+	return nil
+}
+
+// DisconnectAccount safely unmounts all drives owned by accountID and removes its remotes from rclone.conf.
+func (m *Manager) DisconnectAccount(ctx context.Context, accountID string, force bool) error {
+	_, _, snap, _, err := m.accounts.GetTokenAndCredentials(accountID)
+	if err != nil {
+		// Allow disconnecting unhydrated local accounts as well.
+		list := m.accounts.List(nil)
+		found := false
+		for _, a := range list {
+			if a.ID == accountID {
+				snap = a
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("không tìm thấy tài khoản %q", accountID)
+		}
+	}
+
+	_, runtimes, _ := m.Snapshot()
+	var mountIDs []string
+	for _, rt := range runtimes {
+		if sliceContainsFold(snap.MountIDs, rt.Config.ID) ||
+			sliceContainsFold(snap.Remotes, NormalizeRemoteSection(rt.Config.Remote)) {
+			mountIDs = append(mountIDs, rt.Config.ID)
+			if !force && rt.VFSStats != nil && rt.VFSStats.DiskCache != nil {
+				dc := rt.VFSStats.DiskCache
+				if dc.UploadsInProgress > 0 || dc.UploadsQueued > 0 || dc.UploadsPaused > 0 {
+					return fmt.Errorf("ổ %s đang có tệp chờ đồng bộ; hãy xả hàng đợi trước hoặc chọn ép ngắt kết nối", rt.Config.DriveLetter)
+				}
+			}
+		}
+	}
+
+	for _, mid := range mountIDs {
+		if err := m.RemoveMount(ctx, mid, force, true, true); err != nil {
+			return err
+		}
+	}
+	for _, rem := range snap.Remotes {
+		stillUsed := false
+		cfg, _, _ := m.Snapshot()
+		for _, mc := range cfg.Mounts {
+			if strings.EqualFold(NormalizeRemoteSection(mc.Remote), rem) {
+				stillUsed = true
+				break
+			}
+		}
+		if !stillUsed {
+			_ = m.store.DeleteRemote(rem)
+		}
+	}
+	m.accounts.RemoveAccount(accountID)
+	m.BumpSeq()
+	return nil
 }

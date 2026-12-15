@@ -74,6 +74,13 @@ func (wui *WebUI) Handler() http.Handler {
 	mux.Handle("/api/logs", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleLogs)))
 	mux.Handle("/api/logs/export", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleLogsExport)))
 	mux.Handle("/api/auth/pkce/start", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handlePKCEStart)))
+	mux.Handle("/api/oauth/login/start", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleOAuthLoginStart)))
+	mux.Handle("/api/oauth/login/status", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleOAuthLoginStatus)))
+	mux.Handle("/api/oauth/login/cancel", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleOAuthLoginCancel)))
+	mux.Handle("/api/accounts", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleAccountsList)))
+	mux.Handle("/api/accounts/", wui.handleAccountDispatch())
+	mux.Handle("/api/drives/available", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleAvailableDrives)))
+	mux.Handle("/api/mounts/attach", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountAttach)))
 	mux.Handle("/api/trash/open", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleTrashOpen)))
 	mux.Handle("/api/app/quit", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleAppQuit)))
 
@@ -198,6 +205,7 @@ func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	wui.mgr.HydrateAccountsBackground()
 	_, runtimes, summary := wui.mgr.Snapshot()
 	var pkce *PKCEChallenge
 	if wui.mgr.auth != nil {
@@ -207,11 +215,17 @@ func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
 	flags := wui.mgr.supportedFlags
 	wui.mgr.mu.RUnlock()
 
+	accounts := wui.mgr.Accounts(r.Context(), false)
+	freeDrives, _ := wui.mgr.AvailableDriveLetters()
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"summary":        summary,
-		"mounts":         runtimes,
-		"pkce":           pkce,
-		"supportedFlags": flags,
+		"summary":         summary,
+		"mounts":          runtimes,
+		"accounts":        accounts,
+		"availableDrives": freeDrives,
+		"pkce":            pkce,
+		"oauth":           pkce,
+		"supportedFlags":  flags,
 	})
 }
 
@@ -352,6 +366,51 @@ func (wui *WebUI) handleMountAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		http.NotFound(w, r)
+	case "open-web":
+		_, runtimes, _ := wui.mgr.Snapshot()
+		for _, rt := range runtimes {
+			if rt.Config.ID == mountID {
+				target := strings.TrimSpace(rt.Config.WebURL)
+				if target == "" {
+					for _, acc := range wui.mgr.Accounts(r.Context(), false) {
+						if sliceContainsFold(acc.MountIDs, mountID) && acc.WebURL != "" {
+							target = acc.WebURL
+							break
+						}
+					}
+				}
+				if target == "" {
+					target = "https://www.office.com/launch/onedrive"
+				}
+				if err := OpenApprovedURL(target); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+			}
+		}
+		http.NotFound(w, r)
+	case "remove":
+		var req struct {
+			Force        bool  `json:"force"`
+			DeleteRemote *bool `json:"deleteRemote"`
+			ClearCache   *bool `json:"clearCache"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		delRem := true
+		if req.DeleteRemote != nil {
+			delRem = *req.DeleteRemote
+		}
+		clrCache := true
+		if req.ClearCache != nil {
+			clrCache = *req.ClearCache
+		}
+		if err := wui.mgr.RemoveMount(r.Context(), mountID, req.Force, delRem, clrCache); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		http.NotFound(w, r)
 	}
@@ -536,6 +595,23 @@ func (wui *WebUI) handleTrashOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case "cloud":
 		cloudURL := wui.cloudTrash[req.MountID]
+		if cloudURL == "" && req.MountID != "" {
+			_, runtimes, _ := wui.mgr.Snapshot()
+			for _, rt := range runtimes {
+				if rt.Config.ID == req.MountID && strings.HasPrefix(strings.ToLower(rt.Config.WebURL), "https://") {
+					cloudURL = rt.Config.WebURL
+					break
+				}
+			}
+		}
+		if cloudURL == "" {
+			for _, acc := range wui.mgr.Accounts(r.Context(), false) {
+				if acc.WebURL != "" {
+					cloudURL = acc.WebURL
+					break
+				}
+			}
+		}
 		if cloudURL == "" {
 			http.Error(w, "cloud recycle bin URL is not verified for this mount", http.StatusPreconditionFailed)
 			return
@@ -578,6 +654,170 @@ func (wui *WebUI) handleAppQuit(w http.ResponseWriter, r *http.Request) {
 	if wui.onQuit != nil {
 		go wui.onQuit()
 	}
+}
+
+func (wui *WebUI) handleOAuthLoginStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+	var req OAuthLoginRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	ch, err := wui.mgr.auth.StartInteractiveLogin(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, ch)
+}
+
+func (wui *WebUI) handleOAuthLoginStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"oauth": wui.mgr.auth.Status()})
+}
+
+func (wui *WebUI) handleOAuthLoginCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	wui.mgr.auth.Cancel()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (wui *WebUI) handleAccountsList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	syncNow := r.URL.Query().Get("sync") == "1"
+	accounts := wui.mgr.Accounts(r.Context(), syncNow)
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": accounts})
+}
+
+func (wui *WebUI) handleAccountDispatch() http.Handler {
+	getHandler := wui.sec.RequireReadAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trimmed := strings.TrimPrefix(r.URL.Path, "/api/accounts/")
+		parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+		if len(parts) < 2 {
+			http.NotFound(w, r)
+			return
+		}
+		accountID := parts[0]
+		switch {
+		case len(parts) == 2 && parts[1] == "avatar":
+			data, ctype, ok := wui.mgr.accounts.Avatar(accountID)
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", ctype)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case len(parts) == 2 && parts[1] == "discover":
+			q := r.URL.Query().Get("q")
+			siteURL := r.URL.Query().Get("siteUrl")
+			res, err := wui.mgr.DiscoverAccount(r.Context(), accountID, q, siteURL)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+		case len(parts) == 4 && parts[1] == "sites" && parts[3] == "drives":
+			siteName := r.URL.Query().Get("siteName")
+			drives, err := wui.mgr.ListSiteDrives(r.Context(), accountID, parts[2], siteName)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"drives": drives})
+		case len(parts) == 4 && parts[1] == "drives" && parts[3] == "folders":
+			parentID := r.URL.Query().Get("parentId")
+			folders, err := wui.mgr.ListDriveFolders(r.Context(), accountID, parts[2], parentID)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"folders": folders})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	postHandler := wui.sec.RequireWriteAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+			http.Error(w, "duplicate request rejected", http.StatusConflict)
+			return
+		}
+		trimmed := strings.TrimPrefix(r.URL.Path, "/api/accounts/")
+		parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+		if len(parts) == 2 && parts[1] == "disconnect" {
+			var req struct {
+				Force bool `json:"force"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if err := wui.mgr.DisconnectAccount(r.Context(), parts[0], req.Force); err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			getHandler.ServeHTTP(w, r)
+		case http.MethodPost:
+			postHandler.ServeHTTP(w, r)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+func (wui *WebUI) handleAvailableDrives(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	drives, err := wui.mgr.AvailableDriveLetters()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"drives": drives})
+}
+
+func (wui *WebUI) handleMountAttach(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+	var req AttachMountRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "dữ liệu gắn ổ không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	rt, err := wui.mgr.AttachCloudDrive(r.Context(), req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

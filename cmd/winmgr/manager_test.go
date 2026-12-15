@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/oauth2"
 )
 
 type fakeMountProc struct {
@@ -317,4 +318,130 @@ func TestManagerRCCredentialsEnvAndEphemeralBcrypt(t *testing.T) {
 	preserved, err := os.ReadFile(customHT)
 	require.NoError(t, err)
 	assert.Equal(t, "custom:{SHA}ignored\n", string(preserved))
+}
+
+func TestAttachRemoveDisconnectAccountLifecycle(t *testing.T) {
+	mgr, _, servers := newTestManagerFixture(t)
+	ctx := context.Background()
+
+	require.NoError(t, mgr.StartMount(ctx, "x"))
+	mgr.PollOnce(ctx)
+
+	// Add dynamic server handler for new Z: / V: mount RC calls so StopMount works.
+	dynProcs := make(map[string]*fakeMountProc)
+	var dynMu sync.Mutex
+	oldStarter := mgr.processStarter
+	mgr.processStarter = func(c context.Context, bin string, args []string) (MountProcess, error) {
+		for _, a := range args {
+			if a == "Z:" || a == "V:" {
+				p := newFakeProc(2002)
+				dynMu.Lock()
+				dynProcs[strings.ToLower(strings.TrimSuffix(a, ":"))] = p
+				dynMu.Unlock()
+				return p, nil
+			}
+		}
+		return oldStarter(c, bin, args)
+	}
+	zSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"fs":"z","inUse":1,"diskCache":{"bytesUsed":0,"files":0,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+		case "/vfs/queue":
+			_, _ = w.Write([]byte(`{"queue":[]}`))
+		case "/core/stats":
+			_, _ = w.Write([]byte(`{"speed":0}`))
+		case "/core/quit":
+			dynMu.Lock()
+			for _, p := range dynProcs {
+				_ = p.Kill()
+			}
+			dynMu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer zSrv.Close()
+
+	oldFactory := mgr.rcFactory
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		if _, ok := servers[mc.ID]; ok {
+			return oldFactory(mc, mgrCfg)
+		}
+		return &RCClient{baseURL: zSrv.URL, httpCli: zSrv.Client()}
+	}
+
+	graphSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sites/sp-site-1/drives":
+			_, _ = w.Write([]byte(`{"value":[{"id":"drv-sp-proj","name":"Project Docs","driveType":"documentLibrary","webUrl":"https://contoso.sharepoint.com/sites/proj/Shared%20Documents"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer graphSrv.Close()
+	mgr.graph.graphBaseURL = graphSrv.URL
+
+	tok := &oauth2.Token{AccessToken: "live-access", RefreshToken: "live-refresh", Expiry: time.Now().Add(time.Hour)}
+	accSnap := mgr.accounts.RegisterAuthenticatedAccount(
+		ctx, tok,
+		GraphUser{ID: "uid-attach", DisplayName: "Alice", Mail: "alice@contoso.com"},
+		[]CloudDriveItem{{ID: "drv-personal", Name: "OneDrive", DriveType: "business", Quota: &DriveQuota{Used: 10, Total: 100, Percent: 10}}},
+		nil, "", defaultOneDriveClientID, "", "", "", false, false, "", nil,
+	)
+
+	// Attach SharePoint documentLibrary onto Z:
+	rt, err := mgr.AttachCloudDrive(ctx, AttachMountRequest{
+		AccountID:    accSnap.ID,
+		Label:        "Project Docs",
+		DriveLetter:  "Z:",
+		DriveID:      "drv-sp-proj",
+		DriveType:    "documentLibrary",
+		RootFolderID: "folder-sub",
+		WebURL:       "https://contoso.sharepoint.com/sites/proj/Shared%20Documents",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Z:", rt.Config.DriveLetter)
+	assert.True(t, rt.Config.IgnoreSize, "SharePoint mounts must auto-enable ignore_size")
+	assert.True(t, rt.Config.RecycleBin)
+	assert.False(t, rt.Config.HardDelete)
+	assert.Equal(t, "alice@contoso.com", rt.Config.AccountEmail)
+
+	// Existing running mount X: must NOT be flagged NeedsRestart just because Z: was added.
+	_, list, _ := mgr.Snapshot()
+	require.Len(t, list, 3)
+	assert.False(t, list[0].NeedsRestart)
+
+	// Remote exists in rclone.conf with drive_id & root_folder_id.
+	remName := NormalizeRemoteSection(rt.Config.Remote)
+	stored, err := mgr.store.GetRemote(remName)
+	require.NoError(t, err)
+	assert.Equal(t, "drv-sp-proj", stored.DriveID)
+	assert.Equal(t, "folder-sub", stored.RootFolderID)
+
+	// Discover site drives annotates mounted library when root folder matches (without root_folder_id it checks driveID).
+	siteDrives, err := mgr.ListSiteDrives(ctx, accSnap.ID, "sp-site-1", "Project")
+	require.NoError(t, err)
+	require.Len(t, siteDrives, 1)
+
+	// RemoveMount cleanly unmounts, deletes remote section, and removes from mounts.json.
+	require.NoError(t, mgr.RemoveMount(ctx, rt.Config.ID, false, true, true))
+	assert.False(t, mgr.store.HasRemote(remName))
+	_, listAfter, _ := mgr.Snapshot()
+	assert.Len(t, listAfter, 2)
+
+	// Re-attach without root folder and disconnect whole account cleanly.
+	_, err = mgr.AttachCloudDrive(ctx, AttachMountRequest{
+		AccountID:   accSnap.ID,
+		Label:       "Project Root",
+		DriveLetter: "V:",
+		DriveID:     "drv-sp-proj",
+		DriveType:   "documentLibrary",
+	})
+	require.NoError(t, err)
+	require.NoError(t, mgr.DisconnectAccount(ctx, accSnap.ID, false))
+	for _, a := range mgr.Accounts(ctx, false) {
+		assert.NotEqual(t, accSnap.ID, a.ID)
+	}
 }

@@ -45,6 +45,8 @@ type MountConfig struct {
 	Label              string `json:"label"`
 	Remote             string `json:"remote"`
 	DriveLetter        string `json:"drive_letter"`
+	AccountEmail       string `json:"account_email,omitempty"`
+	WebURL             string `json:"web_url,omitempty"`
 	Enabled            bool   `json:"enabled"`
 	RCAddr             string `json:"rc_addr"`
 	CacheDir           string `json:"cache_dir"`

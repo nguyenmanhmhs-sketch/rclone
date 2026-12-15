@@ -132,6 +132,7 @@ func main() {
 			_ = mgr.StartMount(appCtx, mc.ID)
 		}
 	}
+	mgr.HydrateAccountsBackground()
 
 	// Background 5-minute health loop when SSE dashboard clients are closed.
 	go func() {

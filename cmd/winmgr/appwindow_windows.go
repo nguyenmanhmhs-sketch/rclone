@@ -41,7 +41,7 @@ func LaunchDashboardWindow(listenAddr string) error {
 		args := []string{
 			"--app=" + targetURL,
 			"--user-data-dir=" + profileDir,
-			"--window-size=480,700",
+			"--window-size=1000,660",
 		}
 		if err := exec.Command(edge, args...).Start(); err == nil {
 			return nil
