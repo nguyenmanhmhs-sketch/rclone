@@ -202,6 +202,15 @@
             <h3 data-i18n="cloud.megaSectionTitle">Ổ đĩa MEGA.nz đã kết nối</h3>
             <button id="btn-cloud-mega-another" type="button" class="btn small" data-i18n="cloud.addMegaBtn">+ Kết nối MEGA.nz</button>
           </div>
+          <div id="mega-sub-picker" class="site-card stack hidden">
+            <strong data-i18n="mega.subPickerTitle">Gắn nhanh ổ con / thư mục trên MEGA</strong>
+            <div class="row-gap wrap">
+              <select id="mega-sub-select" class="flex-1"></select>
+              <button id="btn-mega-sub-reload" type="button" class="btn small" data-i18n="cloud.reloadBtn">↻ Tải lại danh sách</button>
+              <button id="btn-mega-attach-sub" type="button" class="btn small primary" data-i18n="mega.attachSubBtn">+ Gắn làm ổ đĩa</button>
+              <button id="btn-mega-browse-sub" type="button" class="btn small" data-i18n="cloud.pickFolder">Chọn thư mục con</button>
+            </div>
+          </div>
           <div id="cloud-mega-list" class="stack"></div>
         </div>
 
@@ -363,6 +372,13 @@
             <option value="en">English</option>
           </select>
         </label>
+        <label><span data-i18n="settings.trayNotifyLabel">Thông báo popup ở khay hệ thống</span>
+          <select id="cfg-tray-notify">
+            <option value="critical" data-i18n="settings.trayNotifyCritical">Chỉ lỗi nghiêm trọng (Khuyên dùng)</option>
+            <option value="off" data-i18n="settings.trayNotifyOff">Tắt thông báo popup (chỉ xem màu icon)</option>
+            <option value="all" data-i18n="settings.trayNotifyAll">Tất cả cảnh báo</option>
+          </select>
+        </label>
         <label><span data-i18n="settings.mountSelect">Chọn ổ đĩa muốn chỉnh</span>
           <select id="cfg-mount"></select>
         </label>
@@ -447,6 +463,10 @@
       </label>
       <label><span data-i18n="mega.twoFaLabel">Mã bảo mật 2FA (để trống nếu không bật 2FA)</span>
         <input id="mega-2fa" type="text" inputmode="numeric" maxlength="12" autocomplete="one-time-code" data-i18n-ph="mega.twoFaPh" placeholder="Mã 6 số từ ứng dụng Authenticator" />
+      </label>
+      <label><span data-i18n="mega.subpathLabel">Thư mục con muốn gắn (để trống = Toàn bộ MEGA)</span>
+        <input id="mega-subpath" type="text" list="mega-subpath-list" data-i18n-ph="mega.subpathPh" placeholder="Ví dụ: TaiLieu hoặc CongTy/DuAn" />
+        <datalist id="mega-subpath-list"></datalist>
       </label>
       <div class="grid-2">
         <label><span data-i18n="mega.labelInput">Tên hiển thị ổ đĩa</span>

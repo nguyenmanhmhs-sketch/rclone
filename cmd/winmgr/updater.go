@@ -76,6 +76,7 @@ type UpdateManager struct {
 	applying    bool
 	onChange    func()
 	applyFn     func(installerPath string) error
+	busyCheckFn func(ctx context.Context) (bool, string)
 }
 
 // NewUpdateManager constructs an UpdateManager using official GitHub Releases API.
@@ -219,8 +220,27 @@ func (u *UpdateManager) setCheckError(msg string) UpdateStatus {
 	return snap
 }
 
+// SetBusyCheck registers a callback checked before applying an in-app upgrade.
+func (u *UpdateManager) SetBusyCheck(fn func(ctx context.Context) (bool, string)) {
+	u.mu.Lock()
+	u.busyCheckFn = fn
+	u.mu.Unlock()
+}
+
 // StartApply checks for updates if needed, downloads the verified installer, and triggers upgrade in background.
 func (u *UpdateManager) StartApply(ctx context.Context) (UpdateStatus, error) {
+	u.mu.RLock()
+	busyFn := u.busyCheckFn
+	u.mu.RUnlock()
+	if busyFn != nil {
+		if busy, reason := busyFn(ctx); busy {
+			u.mu.RLock()
+			snap := u.status
+			u.mu.RUnlock()
+			return snap, fmt.Errorf("không thể cập nhật lúc này (%s); vui lòng đóng tệp và chờ đồng bộ xong", reason)
+		}
+	}
+
 	u.mu.Lock()
 	if u.applying {
 		snap := u.status

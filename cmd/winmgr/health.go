@@ -46,24 +46,44 @@ type HealthResult struct {
 	CheckedAt    time.Time
 }
 
+const defaultMinCacheFreeBytes uint64 = 2 << 30 // 2 GiB
+
 // HealthChecker validates drive health via RC stats, queue state, drive root visibility, and optional isolated probe.
 type HealthChecker struct {
-	EnableWriteProbe bool
-	ProbeTimeout     time.Duration
-	CheckTimeout     time.Duration
-	StatPathFn       func(string) error
+	EnableWriteProbe  bool
+	ProbeTimeout      time.Duration
+	CheckTimeout      time.Duration
+	MinCacheFreeBytes uint64
+	StatPathFn        func(string) error
+	DiskFreeBytesFn   func(string) (uint64, error)
 }
 
 // NewHealthChecker constructs a HealthChecker with read-only verification enabled by default.
 func NewHealthChecker(enableWriteProbe bool) *HealthChecker {
 	return &HealthChecker{
-		EnableWriteProbe: enableWriteProbe,
-		ProbeTimeout:     20 * time.Second,
+		EnableWriteProbe:  enableWriteProbe,
+		ProbeTimeout:      20 * time.Second,
+		MinCacheFreeBytes: defaultMinCacheFreeBytes,
 		StatPathFn: func(p string) error {
 			_, err := os.Stat(p)
 			return err
 		},
+		DiskFreeBytesFn: getDiskFreeSpaceBytes,
 	}
+}
+
+func isAuthErrorText(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "esid") ||
+		strings.Contains(lower, "ebadsid") ||
+		strings.Contains(lower, "eaccess") ||
+		strings.Contains(lower, "session expired") ||
+		strings.Contains(lower, "invalid password") ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "401")
 }
 
 // Check evaluates one running mount without masking RC loss or paused queue failures.
@@ -132,6 +152,12 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 
 	queue, qErr := rc.VFSQueue(checkCtx)
 	if qErr != nil {
+		if strings.Contains(strings.ToLower(qErr.Error()), "no vfs active") {
+			res.RCReachable = true
+			res.LatencyMS = time.Since(start).Milliseconds()
+			res.State = StateStarting
+			return res
+		}
 		res.LatencyMS = time.Since(start).Milliseconds()
 		res.State = StateDegraded
 		res.Reason = fmt.Sprintf("vfs/queue failed: %v", qErr)
@@ -185,10 +211,18 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 			res.PausedCount++
 		}
 		kind := strings.ToLower(item.ErrorKind)
-		if kind == "auth" {
+		if kind == "auth" || isAuthErrorText(item.LastError) {
 			res.AuthErrors++
 		} else if kind == "locked" {
 			res.LockedErrors++
+		}
+	}
+	if res.AuthErrors == 0 {
+		for _, tr := range res.Transferred {
+			if tr.Error != "" && isAuthErrorText(tr.Error) {
+				res.AuthErrors++
+				break
+			}
 		}
 	}
 
@@ -211,6 +245,25 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 		return res
 	}
 
+	if hc.DiskFreeBytesFn != nil {
+		cacheTarget := strings.TrimSpace(cfg.CacheDir)
+		if cacheTarget == "" && vfsStats.DiskCache != nil {
+			cacheTarget = strings.TrimSpace(vfsStats.DiskCache.Path)
+		}
+		minFree := hc.MinCacheFreeBytes
+		if minFree == 0 {
+			minFree = defaultMinCacheFreeBytes
+		}
+		if cacheTarget != "" {
+			if freeBytes, dErr := hc.DiskFreeBytesFn(cacheTarget); dErr == nil && freeBytes < minFree {
+				res.LatencyMS = time.Since(start).Milliseconds()
+				res.State = StateDegraded
+				res.Reason = fmt.Sprintf("ổ đĩa chứa bộ nhớ đệm sắp đầy (còn %d MB); hãy dọn trống ổ đĩa hoặc giảm dung lượng đệm", freeBytes>>20)
+				return res
+			}
+		}
+	}
+
 	if hc.EnableWriteProbe {
 		if err := hc.runIsolatedWriteProbe(ctx, drivePath); err != nil {
 			res.LatencyMS = time.Since(start).Milliseconds()
@@ -223,6 +276,64 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 	res.LatencyMS = time.Since(start).Milliseconds()
 	res.State = StateHealthy
 	return res
+}
+
+func isTransientPollDegraded(res HealthResult) bool {
+	if res.State != StateDegraded {
+		return false
+	}
+	if !res.RCReachable {
+		return true
+	}
+	return strings.HasPrefix(res.Reason, "vfs/queue failed:") ||
+		strings.HasPrefix(res.Reason, "mount path ")
+}
+
+func isCriticalDegradedReason(reason string) bool {
+	lower := strings.ToLower(reason)
+	return strings.Contains(lower, "out of space") ||
+		strings.Contains(lower, "bộ nhớ đệm sắp đầy") ||
+		strings.Contains(lower, "low disk space")
+}
+
+func classifyAlertCategory(reason string) string {
+	lower := strings.ToLower(reason)
+	switch {
+	case strings.Contains(lower, "out of space") || strings.Contains(lower, "bộ nhớ đệm sắp đầy") || strings.Contains(lower, "low disk space"):
+		return "disk_space"
+	case strings.Contains(lower, "paused upload"):
+		return "paused_uploads"
+	case strings.Contains(lower, "rc unavailable") || strings.Contains(lower, "vfs/queue failed") || strings.Contains(lower, "connectex") || strings.Contains(lower, "connection refused"):
+		return "rc_transient"
+	case strings.Contains(lower, "unreadable"):
+		return "mount_unreadable"
+	default:
+		return "degraded"
+	}
+}
+
+func friendlyTrayReason(state HealthState, reason string) string {
+	switch state {
+	case StateNeedsAuth:
+		return "Phiên đăng nhập hết hạn — mở Cloud Drive để đăng nhập lại."
+	case StateFailed:
+		return "Ổ đĩa ngừng hoạt động — mở Cloud Drive để bật lại."
+	}
+	switch classifyAlertCategory(reason) {
+	case "disk_space":
+		return "Ổ đĩa chứa bộ nhớ đệm sắp đầy — hãy dọn trống ổ đĩa."
+	case "paused_uploads":
+		return "Có tệp tạm dừng đồng bộ — mở Cloud Drive để kiểm tra."
+	case "rc_transient":
+		return "Đang kết nối lại bộ nhớ đệm nền..."
+	case "mount_unreadable":
+		return "Ổ đĩa tạm thời chưa phản hồi — đang kiểm tra lại."
+	default:
+		if strings.TrimSpace(reason) == "" {
+			return "Ổ đĩa đang gặp sự cố tạm thời."
+		}
+		return reason
+	}
 }
 
 func (hc *HealthChecker) runIsolatedWriteProbe(ctx context.Context, driveRoot string) error {

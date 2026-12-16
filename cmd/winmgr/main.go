@@ -94,7 +94,7 @@ func main() {
 	quitApp := func() {
 		sec.RevokeAll()
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
-		_ = mgr.ShutdownAll(shutdownCtx, false)
+		_ = mgr.FlushAndShutdownAll(shutdownCtx, true)
 		cancelShutdown()
 		if tray != nil {
 			tray.Close()
@@ -106,6 +106,7 @@ func main() {
 		_ = sec.ApprovePairing(pairingID)
 	}, quitApp)
 	upd := NewUpdateManager(mgr.BumpSeq)
+	upd.SetBusyCheck(mgr.HasLiveBusyFiles)
 	wui.SetUpdater(upd)
 
 	if !*noTray {

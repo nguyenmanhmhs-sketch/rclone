@@ -195,6 +195,11 @@ var OptionsInfo = fs.Options{{
 	Default: false,
 	Help:    "Move complete cached files to the OS recycle bin on remove when supported.",
 	Groups:  "VFS",
+}, {
+	Name:    "vfs_conflict_strategy",
+	Default: "off",
+	Help:    "Conflict handling when remote changes before writeback (off or conflict-copy)",
+	Groups:  "VFS",
 }}
 
 func init() {
@@ -240,6 +245,7 @@ type Options struct {
 	HandleCaching       fs.Duration   `config:"vfs_handle_caching"`     // time to keep handle alive after last close
 	MetadataExtension   string        `config:"vfs_metadata_extension"` // if set respond to files with this extension with metadata
 	RecycleBin          bool          `config:"vfs_recycle_bin"`        // move complete cached files to OS recycle bin on remove
+	ConflictStrategy    string        `config:"vfs_conflict_strategy"`  // conflict handling on writeback (off or conflict-copy)
 }
 
 // Opt is the default options modified by the environment variables and command line flags

@@ -81,6 +81,15 @@ type AboutResponse struct {
 	Free    *int64 `json:"free,omitempty"`
 }
 
+// RemoteDirItem represents one directory or file entry returned by operations/list or rclone lsjson.
+type RemoteDirItem struct {
+	Name    string `json:"Name"`
+	Path    string `json:"Path"`
+	IsDir   bool   `json:"IsDir"`
+	Size    int64  `json:"Size,omitempty"`
+	ModTime string `json:"ModTime,omitempty"`
+}
+
 // TransferredItem represents one completed or failed file transfer from core/transferred.
 type TransferredItem struct {
 	Name      string `json:"name"`
@@ -210,4 +219,22 @@ func (c *RCClient) OperationsAbout(ctx context.Context, fsRemote string) (*About
 		return nil, err
 	}
 	return &out, nil
+}
+
+// OperationsList queries operations/list for immediate directories or items at remotePath.
+func (c *RCClient) OperationsList(ctx context.Context, fsRemote, remotePath string, dirsOnly bool) ([]RemoteDirItem, error) {
+	params := map[string]any{
+		"fs":     strings.TrimSpace(fsRemote),
+		"remote": strings.Trim(strings.TrimSpace(remotePath), "/"),
+	}
+	if dirsOnly {
+		params["opt"] = map[string]any{"dirsOnly": true}
+	}
+	var out struct {
+		List []RemoteDirItem `json:"list"`
+	}
+	if err := c.call(ctx, "operations/list", params, &out); err != nil {
+		return nil, err
+	}
+	return out.List, nil
 }

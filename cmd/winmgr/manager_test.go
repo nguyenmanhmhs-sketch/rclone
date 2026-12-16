@@ -90,6 +90,7 @@ func newTestManagerFixture(t *testing.T) (*Manager, map[string]*fakeMountProc, m
 		servers[id] = srv
 	}
 
+	mgr.drainRCFn = nil
 	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
 		return &RCClient{
 			baseURL: servers[mc.ID].URL,
@@ -380,6 +381,7 @@ func TestAttachRemoveDisconnectAccountLifecycle(t *testing.T) {
 	defer zSrv.Close()
 
 	oldFactory := mgr.rcFactory
+	mgr.drainRCFn = nil
 	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
 		if _, ok := servers[mc.ID]; ok {
 			return oldFactory(mc, mgrCfg)
@@ -641,6 +643,7 @@ func TestBuildMountArgsAndConnectMegaMount(t *testing.T) {
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer rcSrv.Close()
+	mgr.drainRCFn = nil
 	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
 		return NewRCClient(strings.TrimPrefix(rcSrv.URL, "http://"), "", "")
 	}
@@ -716,4 +719,321 @@ func TestBuildMountArgsAndConnectMegaMount(t *testing.T) {
 	assert.Equal(t, StateStarting, res.State)
 	assert.True(t, res.RCReachable)
 	assert.Empty(t, res.Reason)
+}
+
+func TestConflictStrategyAndQuarantineDirtyCache(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	cfg, _, _ := mgr.Snapshot()
+
+	// BuildMountArgs must enable conflict-copy when supported, and omit when unsupported.
+	argsWith, err := BuildMountArgs(cfg.Mounts[0], cfg.Manager, mgr.store.ResolvePath(), map[string]bool{"--vfs-conflict-strategy": true})
+	require.NoError(t, err)
+	assert.Contains(t, argsWith, "--vfs-conflict-strategy")
+	assert.Contains(t, argsWith, "conflict-copy")
+
+	argsWithout, err := BuildMountArgs(cfg.Mounts[0], cfg.Manager, mgr.store.ResolvePath(), map[string]bool{})
+	require.NoError(t, err)
+	assert.NotContains(t, argsWithout, "--vfs-conflict-strategy")
+
+	// QuarantineDirtyCache rescues dirty files and skips clean ones before cache removal.
+	cacheDir := filepath.Join(t.TempDir(), "cache_x")
+	dirtyMeta := filepath.Join(cacheDir, "vfsMeta", "docs", "unsynced.docx")
+	dirtyData := filepath.Join(cacheDir, "vfs", "docs", "unsynced.docx")
+	cleanMeta := filepath.Join(cacheDir, "vfsMeta", "docs", "synced.docx")
+	cleanData := filepath.Join(cacheDir, "vfs", "docs", "synced.docx")
+	for _, p := range []string{dirtyMeta, dirtyData, cleanMeta, cleanData} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0700))
+	}
+	require.NoError(t, os.WriteFile(dirtyMeta, []byte(`{"Dirty":true}`), 0600))
+	require.NoError(t, os.WriteFile(dirtyData, []byte("important-unsynced-bytes"), 0600))
+	require.NoError(t, os.WriteFile(cleanMeta, []byte(`{"Dirty":false}`), 0600))
+	require.NoError(t, os.WriteFile(cleanData, []byte("already-on-cloud"), 0600))
+
+	destBase := filepath.Join(t.TempDir(), "quarantine")
+	destRoot, rescued, err := QuarantineDirtyCache(cacheDir, "SharePoint EMC", destBase)
+	require.NoError(t, err)
+	assert.Equal(t, 1, rescued)
+	require.NotEmpty(t, destRoot)
+
+	got, err := os.ReadFile(filepath.Join(destRoot, "docs", "unsynced.docx"))
+	require.NoError(t, err)
+	assert.Equal(t, "important-unsynced-bytes", string(got))
+	_, err = os.Stat(filepath.Join(destRoot, "docs", "synced.docx"))
+	assert.True(t, os.IsNotExist(err))
+}
+
+func TestFlushAndShutdownAllAndLiveBusyCheck(t *testing.T) {
+	mgr, _, servers := newTestManagerFixture(t)
+	var xExpiryCalls, xQuitCalls atomic.Int32
+	var xBusy atomic.Bool
+	xBusy.Store(true)
+
+	xProc := newFakeProc(5001)
+	yProc := newFakeProc(5002)
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		for _, a := range args {
+			if a == "X:" {
+				return xProc, nil
+			}
+		}
+		return yProc, nil
+	}
+	servers["x"].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			if xBusy.Load() {
+				_, _ = w.Write([]byte(`{"inUse":0,"diskCache":{"uploadsInProgress":0,"uploadsQueued":1,"uploadsPaused":0}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"inUse":0,"diskCache":{"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+			}
+		case "/vfs/queue":
+			_, _ = w.Write([]byte(`{"queue":[{"id":77,"name":"draft.docx","expiry":4.2,"paused":false},{"id":78,"name":"locked.docx","expiry":10,"paused":true}]}`))
+		case "/vfs/queue-set-expiry":
+			xExpiryCalls.Add(1)
+			xBusy.Store(false)
+			_, _ = w.Write([]byte(`{}`))
+		case "/core/quit":
+			xQuitCalls.Add(1)
+			_ = xProc.Kill()
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	servers["y"].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/core/quit" {
+			_ = yProc.Kill()
+		}
+		_, _ = w.Write([]byte(`{"inUse":0,"diskCache":{"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+	})
+
+	require.NoError(t, mgr.StartMount(context.Background(), "x"))
+	require.NoError(t, mgr.StartMount(context.Background(), "y"))
+
+	busy, reason := mgr.HasLiveBusyFiles(context.Background())
+	assert.True(t, busy)
+	assert.Contains(t, reason, "X:")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errs := mgr.FlushAndShutdownAll(ctx, true)
+	assert.Empty(t, errs)
+	assert.Equal(t, int32(1), xExpiryCalls.Load())
+	assert.GreaterOrEqual(t, xQuitCalls.Load(), int32(1))
+
+	_, list, _ := mgr.Snapshot()
+	for _, rt := range list {
+		assert.Equal(t, StateStopped, rt.State)
+	}
+}
+
+func TestLowCacheDiskSpaceWarningAndMegaReconnect(t *testing.T) {
+	mgr, _, servers := newTestManagerFixture(t)
+	driveRoot := t.TempDir()
+	servers["x"].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"inUse":0,"diskCache":{"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+		case "/vfs/queue":
+			_, _ = w.Write([]byte(`{"queue":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	hc := NewHealthChecker(false)
+	hc.StatPathFn = func(string) error { return nil }
+	hc.MinCacheFreeBytes = 2 << 30
+	hc.DiskFreeBytesFn = func(string) (uint64, error) { return 512 << 20, nil }
+
+	cfg, _, _ := mgr.Snapshot()
+	mc := cfg.Mounts[0]
+	mc.DriveLetter = driveRoot
+	mc.CacheDir = t.TempDir()
+	res := hc.Check(context.Background(), mc, NewRCClient(strings.TrimPrefix(servers["x"].URL, "http://"), "", ""))
+	assert.Equal(t, StateDegraded, res.State)
+	assert.Contains(t, res.Reason, "sắp đầy")
+
+	// Verify MEGA auth error detection (ESID) triggers StateNeedsAuth.
+	servers["x"].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"inUse":0,"diskCache":{"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":1}}`))
+		case "/vfs/queue":
+			_, _ = w.Write([]byte(`{"queue":[{"id":1,"name":"doc.txt","paused":true,"lastError":"ESID invalid session"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	hc.DiskFreeBytesFn = func(string) (uint64, error) { return 50 << 30, nil }
+	resAuth := hc.Check(context.Background(), mc, NewRCClient(strings.TrimPrefix(servers["x"].URL, "http://"), "", ""))
+	assert.Equal(t, StateNeedsAuth, resAuth.State)
+
+	// ReconnectMegaMount rolls back on failed probe and updates credentials + restarts on success.
+	var curProc MountProcess
+	rcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/core/quit" && curProc != nil {
+			_ = curProc.Kill()
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer rcSrv.Close()
+	mgr.rcFactory = func(MountConfig, ManagerConfig) *RCClient {
+		return NewRCClient(strings.TrimPrefix(rcSrv.URL, "http://"), "", "")
+	}
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) { return []string{"M:"}, nil }
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		curProc = newFakeProc(5101)
+		return curProc, nil
+	}
+	total := int64(20 << 30)
+	used := int64(4 << 30)
+	mgr.megaProbeFn = func(ctx context.Context, remote string) (*AboutResponse, error) {
+		return &AboutResponse{Total: &total, Used: &used}, nil
+	}
+	rt, err := mgr.ConnectMegaMount(context.Background(), MegaConnectRequest{
+		Email:       "old@mega.test",
+		Password:    "OldPass#1",
+		DriveLetter: "M:",
+	})
+	require.NoError(t, err)
+
+	mgr.megaProbeFn = func(ctx context.Context, remote string) (*AboutResponse, error) {
+		return nil, errors.New("EACCESS bad password")
+	}
+	_, err = mgr.ReconnectMegaMount(context.Background(), rt.Config.ID, MegaConnectRequest{Password: "WrongNewPass"})
+	require.Error(t, err)
+	megasAfterRollback, err := mgr.store.ListMegaRemotes()
+	require.NoError(t, err)
+	require.Len(t, megasAfterRollback, 1)
+	assert.Equal(t, "old@mega.test", megasAfterRollback[0].User)
+
+	mgr.megaProbeFn = func(ctx context.Context, remote string) (*AboutResponse, error) {
+		return &AboutResponse{Total: &total, Used: &used}, nil
+	}
+	rt2, err := mgr.ReconnectMegaMount(context.Background(), rt.Config.ID, MegaConnectRequest{
+		Email:    "new@mega.test",
+		Password: "NewValidPass#2",
+		TwoFA:    "999111",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "new@mega.test", rt2.Config.AccountEmail)
+
+	// ListMegaFolders uses active healthy RC operations/list and AttachMegaSubpath shares the remote cleanly.
+	servers["mega_rc"] = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"inUse":0,"diskCache":{"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+		case "/vfs/queue":
+			_, _ = w.Write([]byte(`{"queue":[]}`))
+		case "/operations/list":
+			_, _ = w.Write([]byte(`{"list":[{"Name":"Dropbox","Path":"Dropbox","IsDir":true},{"Name":"Obsidian","Path":"Obsidian","IsDir":true},{"Name":"readme.txt","Path":"readme.txt","IsDir":false}]}`))
+		case "/core/quit":
+			if curProc != nil {
+				_ = curProc.Kill()
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer servers["mega_rc"].Close()
+	mgr.rcFactory = func(MountConfig, ManagerConfig) *RCClient {
+		return NewRCClient(strings.TrimPrefix(servers["mega_rc"].URL, "http://"), "", "")
+	}
+	mgr.mu.Lock()
+	mgr.mounts[rt2.Config.ID].State = StateHealthy
+	mgr.mounts[rt2.Config.ID].rc = mgr.rcFactory(rt2.Config, ManagerConfig{})
+	mgr.mu.Unlock()
+
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) { return []string{"W:"}, nil }
+	subRT, err := mgr.AttachMegaSubpath(context.Background(), AttachMegaSubpathRequest{
+		Remote:      NormalizeRemoteSection(rt2.Config.Remote),
+		Subpath:     "Dropbox",
+		DriveLetter: "W:",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, NormalizeRemoteSection(rt2.Config.Remote)+":Dropbox", subRT.Config.Remote)
+	assert.Equal(t, "W:", subRT.Config.DriveLetter)
+
+	mgr.mu.Lock()
+	mgr.mounts[rt2.Config.ID].State = StateHealthy
+	mgr.mounts[rt2.Config.ID].rc = mgr.rcFactory(rt2.Config, ManagerConfig{})
+	mgr.mu.Unlock()
+
+	folders, err := mgr.ListMegaFolders(context.Background(), NormalizeRemoteSection(rt2.Config.Remote), "")
+	require.NoError(t, err)
+	require.Len(t, folders, 2)
+	assert.Equal(t, "Dropbox", folders[0].Path)
+	assert.Equal(t, "W:", folders[0].MountedDrive)
+	assert.Empty(t, folders[1].MountedDrive)
+
+	// Attaching duplicate root ("") fails cleanly so UI cannot double-mount the same root remote.
+	_, dupErr := mgr.AttachMegaSubpath(context.Background(), AttachMegaSubpathRequest{
+		Remote: NormalizeRemoteSection(rt2.Config.Remote),
+	})
+	require.Error(t, dupErr)
+}
+
+func TestStartupGraceAndTransientPollDebounce(t *testing.T) {
+	mgr, _, servers := newTestManagerFixture(t)
+	ctx := context.Background()
+
+	// Closed server simulates TCP connectex while rclone is still booting RC during startup grace.
+	servers["y"].Close()
+	require.NoError(t, mgr.StartMount(ctx, "y"))
+	mgr.PollOnce(ctx)
+	_, list, summary := mgr.Snapshot()
+	require.Len(t, list, 2)
+	assert.Equal(t, StateStarting, list[1].State)
+	assert.False(t, list[1].Stale)
+	assert.Empty(t, list[1].Reason)
+	assert.False(t, summary.CriticalAlert)
+
+	// Rebind healthy RC server (also covering "no vfs active" on /vfs/queue -> StateStarting first).
+	var qPhase atomic.Int32
+	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"inUse":0,"diskCache":{"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+		case "/vfs/queue":
+			if qPhase.Load() == 0 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"no VFS active and \"fs\" parameter not supplied"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"queue":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer newSrv.Close()
+	addr := strings.TrimPrefix(newSrv.URL, "http://")
+	mgr.mu.Lock()
+	mgr.mounts["y"].Config.RCAddr = addr
+	mgr.mounts["y"].rc = NewRCClient(addr, "", "")
+	mgr.mu.Unlock()
+
+	mgr.PollOnce(ctx)
+	_, list, _ = mgr.Snapshot()
+	assert.Equal(t, StateStarting, list[1].State)
+
+	qPhase.Store(1)
+	mgr.PollOnce(ctx)
+	_, list, _ = mgr.Snapshot()
+	assert.Equal(t, StateHealthy, list[1].State)
+
+	// First transient poll failure while healthy stays StateHealthy (no noisy single-tick flash).
+	newSrv.Close()
+	mgr.PollOnce(ctx)
+	_, list, _ = mgr.Snapshot()
+	assert.Equal(t, StateHealthy, list[1].State)
+
+	// Second consecutive failure promotes to StateDegraded with non-critical friendly tray text.
+	mgr.PollOnce(ctx)
+	_, list, summary = mgr.Snapshot()
+	assert.Equal(t, StateDegraded, list[1].State)
+	assert.True(t, list[1].Stale)
+	assert.False(t, summary.CriticalAlert)
+	assert.Contains(t, summary.TrayReason, "Y:")
 }

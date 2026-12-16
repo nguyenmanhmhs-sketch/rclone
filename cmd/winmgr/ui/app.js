@@ -10,11 +10,14 @@ const state = {
   cfg: null,
   supportedFlags: {},
   selectedAccountId: "",
+  selectedPopoverTarget: "",
   lastCompletedOAuthId: "",
   discoveryByAccount: {},
   siteDrives: {},
   loadingSites: {},
   siteDriveErrors: {},
+  megaFoldersByRemote: {},
+  loadingMegaFolders: {},
   lastHomeKey: "",
   lastFeedKey: "",
   lastCloudKey: "",
@@ -31,6 +34,7 @@ const state = {
   letterContext: null,
   renameContext: null,
   folderCtx: null,
+  megaReconnectContext: null,
   autoAttaching: {},
 };
 
@@ -69,9 +73,19 @@ function toggleSharePointHidden(key, label) {
 }
 
 window.addEventListener("unhandledrejection", (ev) => {
-  if (ev.reason) {
-    toast(ev.reason.message || String(ev.reason));
+  if (!ev.reason) return;
+  if (ev.reason.name === "AbortError") return;
+  const msg = ev.reason.message || String(ev.reason);
+  // Silent background re-pairing / reconnect handles transient session and loopback drops quietly.
+  if (
+    msg === t("msg.sessionExpired") ||
+    msg === t("msg.backendDisconnected") ||
+    msg === "Failed to fetch" ||
+    msg.includes("NetworkError")
+  ) {
+    return;
   }
+  toast(msg);
 });
 
 function toast(msg, ms = 4200) {
@@ -143,7 +157,17 @@ async function apiFetch(path, opts = {}, retriedAfterSync = false) {
       headers.set("Content-Type", "application/json");
     }
   }
-  const resp = await fetch(path, { credentials: "same-origin", ...opts, headers });
+  let resp;
+  try {
+    resp = await fetch(path, { credentials: "same-origin", ...opts, headers });
+  } catch {
+    await new Promise((r) => setTimeout(r, 350));
+    try {
+      resp = await fetch(path, { credentials: "same-origin", ...opts, headers });
+    } catch {
+      throw new Error(t("msg.backendDisconnected"));
+    }
+  }
   if (resp.status === 401) {
     // Another open Cloud Drive window may have refreshed the shared cookie/localStorage token.
     if (!retriedAfterSync && loadSessionLocal() && state.sessionToken && state.sessionToken !== usedToken) {
@@ -205,6 +229,10 @@ function disconnectSession(autoRestartPairing = false) {
 
 let sseRetryTimer = null;
 function connectSSE() {
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = null;
+  }
   if (state.eventSource) state.eventSource.close();
   const es = new EventSource("/api/events");
   es.addEventListener("update", () => {
@@ -215,11 +243,19 @@ function connectSSE() {
       es.close();
       return;
     }
+    const closed = es.readyState === EventSource.CLOSED;
     if (sseRetryTimer) return;
     sseRetryTimer = setTimeout(() => {
       sseRetryTimer = null;
-      if (state.sessionToken) refreshState().catch(() => {});
-    }, 2000);
+      if (!state.sessionToken) return;
+      refreshState()
+        .then(() => {
+          if (closed && state.sessionToken) connectSSE();
+        })
+        .catch(() => {
+          if (state.sessionToken) connectSSE();
+        });
+    }, 2500);
   };
   state.eventSource = es;
 }
@@ -374,6 +410,19 @@ async function fetchAndApplyState(fetchOpts = {}) {
   if (accounts.length > 0 && (!state.selectedAccountId || !accounts.some((a) => a.id === state.selectedAccountId))) {
     state.selectedAccountId = accounts[0].id;
   }
+  const megaMounts = (data.mounts || []).filter((m) => (m.config.provider || "").toLowerCase() === "mega");
+  const curTarget = state.selectedPopoverTarget || "";
+  const validMsTarget = curTarget.startsWith("ms:") && accounts.some((a) => "ms:" + a.id === curTarget);
+  const validMegaTarget = curTarget.startsWith("mega:") && megaMounts.some((m) => "mega:" + m.config.id === curTarget);
+  if (!validMsTarget && !validMegaTarget) {
+    if (accounts.length > 0) {
+      state.selectedPopoverTarget = "ms:" + state.selectedAccountId;
+    } else if (megaMounts.length > 0) {
+      state.selectedPopoverTarget = "mega:" + megaMounts[0].config.id;
+    } else {
+      state.selectedPopoverTarget = "";
+    }
+  }
   for (const a of accounts) {
     ensureAvatarLoaded(a);
   }
@@ -429,7 +478,15 @@ function renderTopStatus() {
   });
 }
 
-function applyAvatarVisual(acc, imgEl, fallbackEl) {
+function applyAvatarVisual(acc, imgEl, fallbackEl, megaMount = null) {
+  if (megaMount) {
+    imgEl.classList.add("hidden");
+    fallbackEl.classList.remove("hidden");
+    fallbackEl.classList.add("mega");
+    fallbackEl.textContent = "M";
+    return;
+  }
+  fallbackEl.classList.remove("mega");
   const url = acc && state.avatarUrls[acc.id];
   if (url && url !== "loading") {
     imgEl.src = url;
@@ -442,14 +499,57 @@ function applyAvatarVisual(acc, imgEl, fallbackEl) {
   }
 }
 
-function renderAccountChrome() {
+function getActivePopoverSelection() {
   const accounts = (state.latest && state.latest.accounts) || [];
+  const mounts = (state.latest && state.latest.mounts) || [];
+  const megaMounts = mounts.filter((m) => (m.config.provider || "").toLowerCase() === "mega");
+  const tgt = state.selectedPopoverTarget || "";
+
+  if (tgt.startsWith("mega:")) {
+    const mid = tgt.slice(5);
+    const m = megaMounts.find((x) => x.config.id === mid);
+    if (m) return { kind: "mega", acc: null, mega: m, accounts, megaMounts };
+  }
+  if (tgt.startsWith("ms:")) {
+    const aid = tgt.slice(3);
+    const a = accounts.find((x) => x.id === aid);
+    if (a) return { kind: "ms", acc: a, mega: null, accounts, megaMounts };
+  }
   const activeAcc = accounts.find((a) => a.id === state.selectedAccountId) || accounts[0] || null;
-
-  applyAvatarVisual(activeAcc, el("top-avatar-img"), el("top-avatar-fallback"));
-  applyAvatarVisual(activeAcc, el("pop-avatar-img"), el("pop-avatar-fallback"));
-
   if (activeAcc) {
+    return { kind: "ms", acc: activeAcc, mega: null, accounts, megaMounts };
+  }
+  if (megaMounts.length > 0) {
+    return { kind: "mega", acc: null, mega: megaMounts[0], accounts, megaMounts };
+  }
+  return { kind: "none", acc: null, mega: null, accounts, megaMounts };
+}
+
+function renderAccountChrome() {
+  const { kind, acc: activeAcc, mega: activeMega, accounts, megaMounts } = getActivePopoverSelection();
+
+  applyAvatarVisual(activeAcc, el("top-avatar-img"), el("top-avatar-fallback"), activeMega);
+  applyAvatarVisual(activeAcc, el("pop-avatar-img"), el("pop-avatar-fallback"), activeMega);
+
+  if (kind === "mega" && activeMega) {
+    const mLabel = displayMountLabel(activeMega);
+    el("pop-greeting").textContent = t("pop.greetingUser", { name: mLabel });
+    el("pop-email").textContent = `${activeMega.config.account_email || "MEGA.nz"} · ${mountShortBadge(activeMega)}`;
+    el("btn-popover-disconnect").disabled = false;
+    el("btn-popover-disconnect").classList.remove("hidden");
+    if (activeMega.quota && activeMega.quota.total > 0) {
+      const pct = Math.min(100, Math.max(0, activeMega.quota.percent || Math.round((activeMega.quota.used * 100) / activeMega.quota.total)));
+      el("pop-quota-card").classList.remove("hidden");
+      el("pop-quota-text").textContent = t("pop.quotaUsed", {
+        pct,
+        total: formatBytes(activeMega.quota.total),
+        used: formatBytes(activeMega.quota.used),
+      });
+      el("pop-quota-bar").style.width = `${Math.max(2, pct)}%`;
+    } else {
+      el("pop-quota-card").classList.add("hidden");
+    }
+  } else if (kind === "ms" && activeAcc) {
     el("pop-greeting").textContent = t("pop.greetingUser", { name: activeAcc.displayName || "User" });
     el("pop-email").textContent = activeAcc.email || t("pop.emailFallback");
     el("btn-popover-disconnect").disabled = false;
@@ -478,7 +578,8 @@ function renderAccountChrome() {
   for (const acc of accounts) {
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "pop-acc-item" + (activeAcc && acc.id === activeAcc.id ? " selected" : "");
+    const isSel = kind === "ms" && activeAcc && acc.id === activeAcc.id;
+    row.className = "pop-acc-item" + (isSel ? " selected" : "");
     const av = document.createElement("span");
     av.className = "avatar-circle small";
     av.textContent = initialsFrom(acc.displayName, acc.email);
@@ -499,6 +600,9 @@ function renderAccountChrome() {
     row.append(av, meta, pill);
     row.onclick = () => {
       state.selectedAccountId = acc.id;
+      state.selectedPopoverTarget = "ms:" + acc.id;
+      renderAccountChrome();
+      renderCloudExplorer(true);
       el("account-popover").classList.add("hidden");
       if (acc.status === "needs_auth") {
         startBrowserOAuth(acc.id, acc.remotes && acc.remotes[0] ? `${acc.remotes[0]}:` : "");
@@ -510,12 +614,11 @@ function renderAccountChrome() {
     list.append(row);
   }
 
-  const mounts = (state.latest && state.latest.mounts) || [];
-  for (const m of mounts) {
-    if ((m.config.provider || "").toLowerCase() !== "mega") continue;
+  for (const m of megaMounts) {
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "pop-acc-item";
+    const isSel = kind === "mega" && activeMega && m.config.id === activeMega.config.id;
+    row.className = "pop-acc-item" + (isSel ? " selected" : "");
     const av = document.createElement("span");
     av.className = "avatar-circle small mega";
     av.textContent = "M";
@@ -535,6 +638,9 @@ function renderAccountChrome() {
 
     row.append(av, meta, pill);
     row.onclick = () => {
+      state.selectedPopoverTarget = "mega:" + m.config.id;
+      renderAccountChrome();
+      renderCloudExplorer(true);
       el("account-popover").classList.add("hidden");
       switchView("cloud");
     };
@@ -783,6 +889,30 @@ function renderHome() {
       btnRemove.onclick = () => removeMountWithConfirm(m);
 
       acts.append(btnOpen, btnRename, btnLetter, btnToggle, btnRemove);
+      if ((m.config.provider || "").toLowerCase() === "mega") {
+        if (!m.config.remote || String(m.config.remote).trim().endsWith(":")) {
+          const btnSub = document.createElement("button");
+          btnSub.type = "button";
+          btnSub.className = "btn small";
+          btnSub.textContent = t("btn.megaSub");
+          btnSub.onclick = () => {
+            state.selectedPopoverTarget = "mega:" + m.config.id;
+            switchView("cloud");
+            renderCloudExplorer(true);
+            const remSec = remoteSectionName(m.config.remote);
+            if (remSec) loadMegaFolders(remSec).catch(() => {});
+          };
+          acts.prepend(btnSub);
+        }
+        if (m.state === "NEEDS_AUTH" || m.state === "FAILED") {
+          const btnReauth = document.createElement("button");
+          btnReauth.type = "button";
+          btnReauth.className = "btn small primary";
+          btnReauth.textContent = t("btn.reauthMega");
+          btnReauth.onclick = () => openMegaModal(m);
+          acts.prepend(btnReauth);
+        }
+      }
 
       const foot = document.createElement("div");
       foot.className = "drive-row-foot";
@@ -1065,13 +1195,16 @@ function renderHomeFeed(mounts, q) {
 function renderCloudExplorer(force = false) {
   const accounts = (state.latest && state.latest.accounts) || [];
   const mounts = (state.latest && state.latest.mounts) || [];
+  const megaMounts = mounts.filter((m) => (m.config.provider || "").toLowerCase() === "mega");
   const q = (state.searchQuery || "").trim().toLowerCase();
   const activeAccId = state.selectedAccountId || (accounts[0] && accounts[0].id) || "";
+  const activeTarget = state.selectedPopoverTarget || (activeAccId ? "ms:" + activeAccId : (megaMounts[0] ? "mega:" + megaMounts[0].config.id : ""));
   const disc = activeAccId ? state.discoveryByAccount[activeAccId] : null;
 
   const cloudKey = JSON.stringify({
     lang: getLang(),
     activeAccId,
+    activeTarget,
     q,
     acc: accounts.map((a) => [a.id, a.displayName, a.email, a.status, a.mountIds]),
     mounts: mounts.map((m) => [m.config.id, m.config.drive_letter, m.config.label, m.config.provider || "", m.state, m.quota ? m.quota.used : -1]),
@@ -1094,20 +1227,27 @@ function renderCloudExplorer(force = false) {
   sel.replaceChildren();
   for (const acc of accounts) {
     const opt = document.createElement("option");
-    opt.value = acc.id;
+    opt.value = "ms:" + acc.id;
     opt.textContent = `${acc.displayName || acc.email}${acc.email ? ` (${acc.email})` : ""}`;
     sel.append(opt);
   }
-  if (state.selectedAccountId) sel.value = state.selectedAccountId;
+  for (const m of megaMounts) {
+    const opt = document.createElement("option");
+    opt.value = "mega:" + m.config.id;
+    opt.textContent = `[MEGA.nz] ${displayMountLabel(m)} (${m.config.account_email || m.config.drive_letter})`;
+    sel.append(opt);
+  }
+  if (activeTarget) sel.value = activeTarget;
 
-  const hasAccounts = accounts.length > 0;
-  el("cloud-account-select").classList.toggle("hidden", !hasAccounts);
-  el("cloud-empty-state").classList.toggle("hidden", hasAccounts);
-  el("cloud-explorer").classList.toggle("hidden", !hasAccounts);
-  renderMegaCloudSection(mounts, q);
-  if (!hasAccounts) return;
+  const hasAny = accounts.length > 0 || megaMounts.length > 0;
+  const isMegaSelected = activeTarget.startsWith("mega:") && megaMounts.length > 0;
+  el("cloud-account-select").classList.toggle("hidden", !hasAny);
+  el("cloud-empty-state").classList.toggle("hidden", hasAny);
+  el("cloud-explorer").classList.toggle("hidden", !hasAny || isMegaSelected || accounts.length === 0);
+  renderMegaCloudSection(mounts, q, isMegaSelected ? activeTarget.slice(5) : "", isMegaSelected);
+  if (isMegaSelected || accounts.length === 0) return;
 
-  const acc = accounts.find((a) => a.id === sel.value) || accounts[0];
+  const acc = accounts.find((a) => "ms:" + a.id === sel.value) || accounts[0];
   if (!acc) return;
 
   const accDisc = state.discoveryByAccount[acc.id];
@@ -1181,22 +1321,138 @@ function renderCloudExplorer(force = false) {
 }
 renderCloudExplorer._loading = {};
 
-function renderMegaCloudSection(mounts, q) {
+function remoteSectionName(remoteStr) {
+  const s = String(remoteStr || "").trim();
+  const idx = s.indexOf(":");
+  return idx >= 0 ? s.slice(0, idx).trim() : s;
+}
+
+async function loadMegaFolders(remSection, force = false, silent = !force) {
+  if (!remSection) return [];
+  if (!force && state.megaFoldersByRemote[remSection]) {
+    return state.megaFoldersByRemote[remSection];
+  }
+  state.loadingMegaFolders[remSection] = true;
+  renderCloudExplorer(true);
+  try {
+    const resp = await apiFetch(`/api/mega/folders?remote=${encodeURIComponent(remSection)}`);
+    const data = await resp.json();
+    state.megaFoldersByRemote[remSection] = data.folders || [];
+    return state.megaFoldersByRemote[remSection];
+  } catch (e) {
+    if (!silent) toast(e.message);
+    return [];
+  } finally {
+    delete state.loadingMegaFolders[remSection];
+    renderCloudExplorer(true);
+  }
+}
+
+async function attachMegaSubpath(remSection, subpath, triggerBtn = null) {
+  const prevText = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = t("mega.attachingSub");
+  }
+  try {
+    const resp = await apiFetch("/api/mega/attach-sub", {
+      method: "POST",
+      body: JSON.stringify({
+        remote: remSection,
+        subpath: subpath || "",
+      }),
+    });
+    const data = await resp.json();
+    delete state.megaFoldersByRemote[remSection];
+    await refreshState();
+    const m = data.mount;
+    toast(t("mega.subAttachedToast", {
+      path: subpath || "/",
+      letter: (m && m.config && m.config.drive_letter) || "",
+    }));
+    switchView("home");
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevText;
+    }
+  }
+}
+
+function renderMegaCloudSection(mounts, q, selectedMegaId = "", forceShow = false) {
   const card = el("cloud-mega-card");
   const list = el("cloud-mega-list");
+  const subPicker = el("mega-sub-picker");
+  const subSel = el("mega-sub-select");
   if (!card || !list) return;
   const megaMounts = (mounts || []).filter((m) => {
     if ((m.config.provider || "").toLowerCase() !== "mega") return false;
     if (!q) return true;
-    return [m.config.drive_letter, displayMountLabel(m), m.config.account_email].some(
+    return [m.config.drive_letter, displayMountLabel(m), m.config.account_email, m.config.remote].some(
       (s) => s && s.toLowerCase().includes(q)
     );
   });
   card.classList.toggle("hidden", megaMounts.length === 0);
+
+  const focusMount = (selectedMegaId && megaMounts.find((m) => m.config.id === selectedMegaId)) || megaMounts[0] || null;
+  const remSection = focusMount ? remoteSectionName(focusMount.config.remote) : "";
+  const hasRootMounted = megaMounts.some((m) => remoteSectionName(m.config.remote) === remSection && String(m.config.remote || "").trim().endsWith(":"));
+  if (subPicker && subSel) {
+    subPicker.classList.toggle("hidden", !remSection);
+    if (remSection) {
+      const cached = state.megaFoldersByRemote[remSection];
+      const isLoading = Boolean(state.loadingMegaFolders[remSection]);
+      if (!cached && !isLoading) {
+        loadMegaFolders(remSection).catch(() => {});
+      }
+      const prevVal = subSel.value;
+      subSel.replaceChildren();
+      const rootOpt = document.createElement("option");
+      rootOpt.value = "";
+      rootOpt.textContent = hasRootMounted ? t("mega.subSelectPrompt") : t("mega.subRootOption");
+      subSel.append(rootOpt);
+      let firstUnmountedPath = "";
+      if (isLoading && !cached) {
+        const lOpt = document.createElement("option");
+        lOpt.disabled = true;
+        lOpt.textContent = t("mega.subLoadingOption");
+        subSel.append(lOpt);
+      } else if (cached) {
+        for (const f of cached) {
+          const opt = document.createElement("option");
+          opt.value = f.path;
+          opt.textContent = `📁 /${f.path}${f.mountedDrive ? t("mega.subMountedSuffix", { letter: f.mountedDrive }) : ""}`;
+          subSel.append(opt);
+          if (!firstUnmountedPath && !f.mountedDrive) {
+            firstUnmountedPath = f.path;
+          }
+        }
+      }
+      if (prevVal && [...subSel.options].some((o) => o.value === prevVal)) {
+        subSel.value = prevVal;
+      } else if (hasRootMounted && firstUnmountedPath) {
+        subSel.value = firstUnmountedPath;
+      }
+      const btnAttachSub = el("btn-mega-attach-sub");
+      btnAttachSub.disabled = isLoading && !cached;
+      el("btn-mega-sub-reload").onclick = () => loadMegaFolders(remSection, true);
+      btnAttachSub.onclick = () => {
+        if (hasRootMounted && !subSel.value) {
+          toast(t("mega.subNeedSelectToast"));
+          return;
+        }
+        attachMegaSubpath(remSection, subSel.value, btnAttachSub);
+      };
+      el("btn-mega-browse-sub").onclick = () => openMegaFolderPicker(remSection);
+    }
+  }
+
   list.replaceChildren();
   for (const m of megaMounts) {
     const row = document.createElement("div");
-    row.className = "lib-row";
+    row.className = "lib-row" + (selectedMegaId && m.config.id === selectedMegaId ? " selected" : "");
     if (m.state !== "STOPPED") {
       row.classList.add("clickable-drive");
       row.title = t("home.dblClickHint", { letter: m.config.drive_letter });
@@ -1244,7 +1500,16 @@ function renderMegaCloudSection(mounts, q) {
     removeBtn.className = "btn small danger";
     removeBtn.textContent = t("btn.removeMount");
     removeBtn.onclick = () => removeMountWithConfirm(m);
-    right.append(pill, openBtn, letterBtn, removeBtn);
+    if (m.state === "NEEDS_AUTH" || m.state === "FAILED") {
+      const reauthBtn = document.createElement("button");
+      reauthBtn.type = "button";
+      reauthBtn.className = "btn small primary";
+      reauthBtn.textContent = t("btn.reauthMega");
+      reauthBtn.onclick = () => openMegaModal(m);
+      right.append(pill, reauthBtn, openBtn, letterBtn, removeBtn);
+    } else {
+      right.append(pill, openBtn, letterBtn, removeBtn);
+    }
 
     row.append(left, right);
     list.append(row);
@@ -1778,7 +2043,13 @@ function openRenameModal(m) {
 }
 
 async function openFolderPicker(acc, drive) {
-  state.folderCtx = { acc, drive, stack: [{ id: "", name: localizeDriveName(drive.name) || t("folderModal.root") }] };
+  state.folderCtx = { kind: "onedrive", acc, drive, stack: [{ id: "", name: localizeDriveName(drive.name) || t("folderModal.root") }] };
+  el("folder-modal").classList.remove("hidden");
+  await refreshFolderPicker();
+}
+
+async function openMegaFolderPicker(remSection) {
+  state.folderCtx = { kind: "mega", remote: remSection, stack: [{ id: "", name: t("mega.subRootOption") }] };
   el("folder-modal").classList.remove("hidden");
   await refreshFolderPicker();
 }
@@ -1810,7 +2081,10 @@ async function refreshFolderPicker() {
   list.append(loading);
 
   try {
-    const resp = await apiFetch(`/api/accounts/${encodeURIComponent(ctx.acc.id)}/drives/${encodeURIComponent(ctx.drive.id)}/folders?parentId=${encodeURIComponent(cur.id)}`);
+    const endpoint = ctx.kind === "mega"
+      ? `/api/mega/folders?remote=${encodeURIComponent(ctx.remote)}&path=${encodeURIComponent(cur.id)}`
+      : `/api/accounts/${encodeURIComponent(ctx.acc.id)}/drives/${encodeURIComponent(ctx.drive.id)}/folders?parentId=${encodeURIComponent(cur.id)}`;
+    const resp = await apiFetch(endpoint);
     const data = await resp.json();
     list.replaceChildren();
     const folders = data.folders || [];
@@ -1827,9 +2101,11 @@ async function refreshFolderPicker() {
       const left = document.createElement("button");
       left.type = "button";
       left.className = "link-btn";
-      left.textContent = `📁 ${f.name} (${f.childCount})`;
+      left.textContent = ctx.kind === "mega"
+        ? `📁 ${f.name}${f.mountedDrive ? t("mega.subMountedSuffix", { letter: f.mountedDrive }) : ""}`
+        : `📁 ${f.name} (${f.childCount})`;
       left.onclick = async () => {
-        ctx.stack.push({ id: f.id, name: f.name });
+        ctx.stack.push({ id: ctx.kind === "mega" ? f.path : f.id, name: f.name });
         await refreshFolderPicker();
       };
       const mountBtn = document.createElement("button");
@@ -1838,7 +2114,11 @@ async function refreshFolderPicker() {
       mountBtn.textContent = t("folderModal.mountThis");
       mountBtn.onclick = () => {
         el("folder-modal").classList.add("hidden");
-        autoAttachDrive(ctx.acc, ctx.drive, f.id, f.name, null, true);
+        if (ctx.kind === "mega") {
+          attachMegaSubpath(ctx.remote, f.path);
+        } else {
+          autoAttachDrive(ctx.acc, ctx.drive, f.id, f.name, null, true);
+        }
       };
       row.append(left, mountBtn);
       list.append(row);
@@ -1875,12 +2155,16 @@ async function loadConfigForm() {
 }
 
 function fillMountForm() {
+  el("cfg-lang").value = getLang();
+  const notifyEl = el("cfg-tray-notify");
+  if (notifyEl && state.cfg && state.cfg.manager) {
+    notifyEl.value = state.cfg.manager.tray_notifications || "critical";
+  }
   if (!state.cfg || !state.cfg.mounts.length) return;
   const id = el("cfg-mount").value || state.cfg.mounts[0].id;
   const mc = state.cfg.mounts.find((x) => x.id === id);
   if (!mc) return;
 
-  el("cfg-lang").value = getLang();
   el("cfg-label").value = mc.label || "";
   const cachedLetters = (state.latest && state.latest.availableDrives) || [];
   fillDriveLetterSelect(el("cfg-drive-letter"), cachedLetters, mc.drive_letter, mc.id);
@@ -1907,6 +2191,13 @@ function fillMountForm() {
 
 function readMountFormIntoConfig() {
   const copy = structuredClone(state.cfg);
+  const notifyEl = el("cfg-tray-notify");
+  if (notifyEl) {
+    copy.manager = {
+      ...(copy.manager || {}),
+      tray_notifications: notifyEl.value || "critical",
+    };
+  }
   const id = el("cfg-mount").value;
   const mc = copy.mounts.find((x) => x.id === id);
   if (!mc) return copy;
@@ -2088,17 +2379,31 @@ el("btn-open-wintrash").onclick = async () => {
   try { await apiFetch("/api/trash/open", { method: "POST", body: JSON.stringify({ target: "windows" }) }); } catch (e) { toast(e.message); }
 };
 el("btn-pop-manage-web").onclick = async () => {
+  const { kind, acc, mega } = getActivePopoverSelection();
   const mounts = (state.latest && state.latest.mounts) || [];
-  if (mounts.length === 0) {
+  let targetId = "";
+  if (kind === "mega" && mega) {
+    targetId = mega.config.id;
+  } else if (kind === "ms" && acc) {
+    targetId = (acc.mountIds && acc.mountIds[0]) || "";
+  }
+  if (!targetId && mounts.length > 0) {
+    targetId = mounts[0].config.id;
+  }
+  if (!targetId) {
     toast(t("msg.noMountedDrive"));
     return;
   }
-  try { await apiFetch(`/api/mounts/${encodeURIComponent(mounts[0].config.id)}/open-web`, { method: "POST", body: "{}" }); } catch (e) { toast(e.message); }
+  try { await apiFetch(`/api/mounts/${encodeURIComponent(targetId)}/open-web`, { method: "POST", body: "{}" }); } catch (e) { toast(e.message); }
 };
 
 el("btn-popover-disconnect").onclick = async () => {
-  const accounts = (state.latest && state.latest.accounts) || [];
-  const acc = accounts.find((a) => a.id === state.selectedAccountId) || accounts[0];
+  const { kind, acc, mega } = getActivePopoverSelection();
+  if (kind === "mega" && mega) {
+    el("account-popover").classList.add("hidden");
+    await removeMountWithConfirm(mega);
+    return;
+  }
   if (!acc) return;
   if (!confirm(t("msg.confirmDisconnect", { acc: acc.email || acc.displayName }))) {
     return;
@@ -2157,9 +2462,16 @@ document.addEventListener("click", (e) => {
 });
 
 el("cloud-account-select").onchange = (e) => {
-  state.selectedAccountId = e.target.value;
+  const val = e.target.value || "";
+  state.selectedPopoverTarget = val;
+  if (val.startsWith("ms:")) {
+    state.selectedAccountId = val.slice(3);
+  }
   renderAccountChrome();
-  renderCloudExplorer();
+  renderCloudExplorer(true);
+  if (val.startsWith("ms:")) {
+    loadAccountDiscovery(state.selectedAccountId).catch((err) => toast(err.message));
+  }
 };
 el("btn-cloud-reload").onclick = () => {
   if (!state.selectedAccountId) return;
@@ -2266,7 +2578,11 @@ el("btn-folder-mount-cur").onclick = () => {
   if (!ctx) return;
   const cur = ctx.stack[ctx.stack.length - 1];
   el("folder-modal").classList.add("hidden");
-  autoAttachDrive(ctx.acc, ctx.drive, cur.id, ctx.stack.length > 1 ? cur.name : "", null, true);
+  if (ctx.kind === "mega") {
+    attachMegaSubpath(ctx.remote, cur.id);
+  } else {
+    autoAttachDrive(ctx.acc, ctx.drive, cur.id, ctx.stack.length > 1 ? cur.name : "", null, true);
+  }
 };
 
 function renderUpdateUI() {
@@ -2386,11 +2702,70 @@ el("btn-banner-details").onclick = openSettingsModal;
 el("btn-open-settings").onclick = openSettingsModal;
 el("btn-settings-close").onclick = () => el("settings-modal").classList.add("hidden");
 
-async function openMegaModal() {
+async function openMegaModal(maybeMount = null) {
+  const reconnectMount = maybeMount && maybeMount.config ? maybeMount : null;
+  state.megaReconnectContext = reconnectMount;
   el("mega-password").value = "";
   el("mega-2fa").value = "";
+
+  const titleEl = el("mega-modal-title");
+  const descEl = document.querySelector("#mega-modal > .modal-card > p.muted");
   const letterWrap = el("mega-letter").closest("label");
+  const autoWrap = el("mega-autostart").closest("label");
+  const subpathWrap = el("mega-subpath") ? el("mega-subpath").closest("label") : null;
+  const confirmBtn = el("btn-mega-confirm");
+
+  if (reconnectMount) {
+    const short = mountShortBadge(reconnectMount);
+    titleEl.textContent = t("mega.reauthTitle", { letter: short });
+    if (descEl) descEl.textContent = t("mega.reauthDesc", { letter: short });
+    confirmBtn.textContent = t("mega.reauthBtn");
+    el("mega-email").value = reconnectMount.config.account_email || "";
+    el("mega-label").value = reconnectMount.config.label || "";
+    if (letterWrap) letterWrap.classList.add("hidden");
+    if (autoWrap) autoWrap.classList.add("hidden");
+    if (subpathWrap) subpathWrap.classList.add("hidden");
+    el("mega-modal").classList.remove("hidden");
+    setTimeout(() => el("mega-password").focus(), 20);
+    return;
+  }
+
+  titleEl.textContent = t("mega.modalTitle");
+  if (descEl) descEl.textContent = t("mega.modalDesc");
+  confirmBtn.textContent = t("mega.connectBtn");
   if (letterWrap) letterWrap.classList.toggle("hidden", isLinuxHost());
+  if (autoWrap) autoWrap.classList.remove("hidden");
+  if (subpathWrap) {
+    subpathWrap.classList.remove("hidden");
+    el("mega-subpath").value = "";
+    const refreshMegaSubpathDatalist = () => {
+      const dl = el("mega-subpath-list");
+      if (!dl) return;
+      dl.replaceChildren();
+      const seen = new Set();
+      for (const items of Object.values(state.megaFoldersByRemote || {})) {
+        for (const f of items || []) {
+          if (seen.has(f.path)) continue;
+          seen.add(f.path);
+          const opt = document.createElement("option");
+          opt.value = f.path;
+          dl.append(opt);
+        }
+      }
+    };
+    const megaRemotes = new Set(
+      ((state.latest && state.latest.mounts) || [])
+        .filter((m) => (m.config.provider || "").toLowerCase() === "mega")
+        .map((m) => remoteSectionName(m.config.remote))
+        .filter(Boolean)
+    );
+    for (const remSec of megaRemotes) {
+      if (!state.megaFoldersByRemote[remSec] && !state.loadingMegaFolders[remSec]) {
+        loadMegaFolders(remSec).then(refreshMegaSubpathDatalist).catch(() => {});
+      }
+    }
+    refreshMegaSubpathDatalist();
+  }
   el("mega-modal").classList.remove("hidden");
   try {
     const resp = await apiFetch("/api/drives/available");
@@ -2403,12 +2778,14 @@ async function openMegaModal() {
 }
 
 function closeMegaModal() {
+  state.megaReconnectContext = null;
   el("mega-password").value = "";
   el("mega-2fa").value = "";
   el("mega-modal").classList.add("hidden");
 }
 
 async function submitMegaModal() {
+  const reconnectMount = state.megaReconnectContext;
   const email = el("mega-email").value.trim();
   const password = el("mega-password").value;
   if (!email || !email.includes("@")) {
@@ -2425,17 +2802,29 @@ async function submitMegaModal() {
   btn.disabled = true;
   btn.textContent = t("mega.connecting");
   try {
-    const resp = await apiFetch("/api/mega/connect", {
+    const endpoint = reconnectMount ? "/api/mega/reconnect" : "/api/mega/connect";
+    const payload = reconnectMount
+      ? {
+          mountId: reconnectMount.config.id,
+          email,
+          password,
+          twoFa: el("mega-2fa").value.trim(),
+          label: el("mega-label").value.trim(),
+          useHttps: el("mega-https").checked,
+        }
+      : {
+          email,
+          password,
+          twoFa: el("mega-2fa").value.trim(),
+          subpath: el("mega-subpath") ? el("mega-subpath").value.trim() : "",
+          label: el("mega-label").value.trim(),
+          driveLetter: isLinuxHost() ? "" : el("mega-letter").value,
+          useHttps: el("mega-https").checked,
+          enabled: el("mega-autostart").checked,
+        };
+    const resp = await apiFetch(endpoint, {
       method: "POST",
-      body: JSON.stringify({
-        email,
-        password,
-        twoFa: el("mega-2fa").value.trim(),
-        label: el("mega-label").value.trim(),
-        driveLetter: isLinuxHost() ? "" : el("mega-letter").value,
-        useHttps: el("mega-https").checked,
-        enabled: el("mega-autostart").checked,
-      }),
+      body: JSON.stringify(payload),
     });
     const data = await resp.json();
     el("mega-email").value = "";
@@ -2444,15 +2833,19 @@ async function submitMegaModal() {
     await refreshState();
     switchView("home");
     const m = data.mount;
-    toast(t("mega.connectedToast", {
-      letter: (m && m.config && m.config.drive_letter) || "",
-      label: (m && m.config && m.config.label) || email,
-    }));
+    toast(
+      reconnectMount
+        ? t("mega.reauthDoneToast", { letter: mountShortBadge(reconnectMount) })
+        : t("mega.connectedToast", {
+            letter: (m && m.config && m.config.drive_letter) || "",
+            label: (m && m.config && m.config.label) || email,
+          })
+    );
   } catch (e) {
     toast(e.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = t("mega.connectBtn");
+    btn.textContent = state.megaReconnectContext ? t("mega.reauthBtn") : t("mega.connectBtn");
   }
 }
 

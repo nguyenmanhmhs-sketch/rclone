@@ -45,8 +45,9 @@ type RcloneMegaRemote struct {
 	TwoFA       string `json:"-"`
 	SessionID   string `json:"-"`
 	MasterKey   string `json:"-"`
-	UseHTTPS    bool   `json:"useHttps,omitempty"`
-	HardDelete  bool   `json:"hardDelete,omitempty"`
+	UseHTTPS     bool   `json:"useHttps,omitempty"`
+	HardDelete   bool   `json:"hardDelete,omitempty"`
+	ClearSession bool   `json:"-"`
 }
 
 // NormalizeRemoteSection trims trailing ':' from an rclone remote reference (e.g. "onedrive:" -> "onedrive").
@@ -481,6 +482,10 @@ func (s *RcloneConfStore) UpsertMegaRemote(r RcloneMegaRemote) error {
 	}
 
 	setOpt("2fa", r.TwoFA)
+	if r.ClearSession {
+		gc.DeleteKey(name, "session_id")
+		gc.DeleteKey(name, "master_key")
+	}
 	if strings.TrimSpace(r.SessionID) != "" {
 		gc.SetValue(name, "session_id", strings.TrimSpace(r.SessionID))
 	}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,10 +76,11 @@ type MountRuntime struct {
 	NeedsRestart  bool               `json:"needsRestart,omitempty"`
 	Quota         *DriveQuota        `json:"quota,omitempty"`
 
-	proc      MountProcess
-	rc        *RCClient
-	doneCh    chan struct{}
-	startedAt time.Time
+	proc                     MountProcess
+	rc                       *RCClient
+	doneCh                   chan struct{}
+	startedAt                time.Time
+	consecutiveTransientErrs int
 }
 
 // AggregateSummary describes the overall Tray color and banner state.
@@ -85,6 +88,9 @@ type AggregateSummary struct {
 	Color         string `json:"color"` // red, yellow, blue, green, gray
 	Label         string `json:"label"`
 	Reason        string `json:"reason,omitempty"`
+	TrayReason    string `json:"trayReason,omitempty"`
+	CriticalAlert bool   `json:"criticalAlert,omitempty"`
+	AlertKey      string `json:"alertKey,omitempty"`
 	Uploading     int    `json:"uploading"`
 	Queued        int    `json:"queued"`
 	Paused        int    `json:"paused"`
@@ -119,8 +125,10 @@ type Manager struct {
 	freeDrivesFn   func([]string) ([]string, error)
 	rcFactory      func(cfg MountConfig, mgr ManagerConfig) *RCClient
 	processStarter func(ctx context.Context, rclonePath string, args []string) (MountProcess, error)
-	megaProbeFn    func(ctx context.Context, remote string) (*AboutResponse, error)
-	nowFn          func() time.Time
+	megaProbeFn       func(ctx context.Context, remote string) (*AboutResponse, error)
+	drainRCFn         func(ctx context.Context, mc MountConfig, mgrCfg ManagerConfig)
+	quarantineBaseDir string
+	nowFn             func() time.Time
 }
 
 // NewManager initializes a Manager from a validated Config and file path.
@@ -172,6 +180,7 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 	authMgr.onChangeFn = m.BumpSeq
 	authMgr.onCompleteFn = m.handleOAuthCompleted
 	m.megaProbeFn = m.probeMegaAbout
+	m.drainRCFn = m.drainStaleRCListener
 	if err := m.ensureRCCredentialsLocked(); err != nil {
 		return nil, err
 	}
@@ -276,6 +285,7 @@ func (m *Manager) ProbeSupportedFlags(ctx context.Context) map[string]bool {
 	supported := map[string]bool{
 		"--vfs-write-back-max-tries": false,
 		"--vfs-recycle-bin":          false,
+		"--vfs-conflict-strategy":    false,
 		"--log-file-utf8-bom":        false,
 	}
 	var combined strings.Builder
@@ -390,12 +400,20 @@ func (m *Manager) StartMount(ctx context.Context, id string) error {
 	now := m.nowFn()
 	rt.LastUpdated = now
 	rt.startedAt = now
-	rt.rc = m.rcFactory(rt.Config, m.cfg.Manager)
+	rt.consecutiveTransientErrs = 0
+	rcCli := m.rcFactory(rt.Config, m.cfg.Manager)
+	rt.rc = rcCli
+	mountCfgCopy := rt.Config
+	mgrCfgCopy := m.cfg.Manager
 	m.notifyLocked()
 	starter := m.processStarter
 	bin := m.rclonePath
 	seqAtStart := rt.ProcessSeq
 	m.mu.Unlock()
+
+	if m.drainRCFn != nil {
+		m.drainRCFn(ctx, mountCfgCopy, mgrCfgCopy)
+	}
 
 	proc, err := starter(ctx, bin, args)
 
@@ -581,6 +599,27 @@ func (m *Manager) PollOnce(ctx context.Context) {
 					prevBytes = cur.VFSStats.DiskCache.BytesUsed
 					prevInProg = cur.VFSStats.DiskCache.UploadsInProgress
 					prevQueued = cur.VFSStats.DiskCache.UploadsQueued
+				}
+
+				const startupRCGrace = 25 * time.Second
+				const transientDegradeThreshold = 2
+				if cur.State == StateStarting && !startedAt.IsZero() && m.nowFn().Sub(startedAt) < startupRCGrace && cur.proc != nil && isTransientPollDegraded(res) {
+					// Wait cleanly in StateStarting while rclone mount binds its local RC HTTP port.
+					res.State = StateStarting
+					res.Reason = ""
+					res.RCReachable = true
+				}
+				if res.State == StateHealthy || res.State == StateStarting {
+					cur.consecutiveTransientErrs = 0
+				} else if isTransientPollDegraded(res) {
+					cur.consecutiveTransientErrs++
+					if prevState == StateHealthy && cur.consecutiveTransientErrs < transientDegradeThreshold {
+						res.State = StateHealthy
+						res.Reason = ""
+						res.RCReachable = true
+					}
+				} else {
+					cur.consecutiveTransientErrs = 0
 				}
 
 				cur.State = res.State
@@ -794,11 +833,19 @@ func (m *Manager) Snapshot() (Config, []MountRuntime, AggregateSummary) {
 			hasRed = true
 			if summary.Reason == "" {
 				summary.Reason = fmt.Sprintf("%s: %s", rt.Config.DriveLetter, rt.Reason)
+				summary.TrayReason = fmt.Sprintf("%s: %s", rt.Config.DriveLetter, friendlyTrayReason(rt.State, rt.Reason))
+				summary.CriticalAlert = true
+				summary.AlertKey = fmt.Sprintf("red|%s|%s", rt.State, rt.Config.ID)
 			}
 		case StateDegraded, StateBackoff:
 			hasYellow = true
 			if summary.Reason == "" && rt.Reason != "" {
 				summary.Reason = fmt.Sprintf("%s: %s", rt.Config.DriveLetter, rt.Reason)
+				summary.TrayReason = fmt.Sprintf("%s: %s", rt.Config.DriveLetter, friendlyTrayReason(rt.State, rt.Reason))
+				if isCriticalDegradedReason(rt.Reason) {
+					summary.CriticalAlert = true
+				}
+				summary.AlertKey = fmt.Sprintf("yellow|%s|%s", classifyAlertCategory(rt.Reason), rt.Config.ID)
 			}
 		case StateStarting, StateStopping, StateUnknown:
 			hasYellow = true
@@ -831,6 +878,16 @@ func (m *Manager) Snapshot() (Config, []MountRuntime, AggregateSummary) {
 		summary.Label = "Các ổ đĩa đang tắt"
 	}
 	return cfgCopy, list, summary
+}
+
+// TrayNotificationMode returns the effective tray balloon notification policy.
+func (m *Manager) TrayNotificationMode() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.cfg == nil {
+		return "critical"
+	}
+	return m.cfg.Manager.TrayNotificationMode()
 }
 
 // UpdateConfig saves newCfg with optimistic locking and flags changed mounts as needing restart.
@@ -906,6 +963,174 @@ func (m *Manager) ShutdownAll(ctx context.Context, force bool) map[string]error 
 	for _, id := range ids {
 		if err := m.StopMount(ctx, id, force); err != nil {
 			errs[id] = err
+		}
+	}
+	return errs
+}
+
+func (m *Manager) drainStaleRCListener(ctx context.Context, mc MountConfig, mgrCfg ManagerConfig) {
+	addr := strings.TrimSpace(mc.RCAddr)
+	if addr == "" {
+		return
+	}
+	conn, err := net.DialTimeout("tcp", addr, 120*time.Millisecond)
+	if err != nil {
+		return
+	}
+	_ = conn.Close()
+
+	rc := m.rcFactory(mc, mgrCfg)
+	if rc == nil {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_ = rc.CoreQuit(qCtx)
+	cancel()
+
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		c, dErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if dErr != nil {
+			return
+		}
+		_ = c.Close()
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// FlushQueues immediately triggers writeback upload for non-paused queued items across active mounts.
+func (m *Manager) FlushQueues(ctx context.Context) {
+	m.mu.RLock()
+	type target struct {
+		rc *RCClient
+	}
+	var targets []target
+	for _, id := range m.order {
+		if rt := m.mounts[id]; rt != nil && rt.State != StateStopped && rt.rc != nil {
+			targets = append(targets, target{rc: rt.rc})
+		}
+	}
+	m.mu.RUnlock()
+
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		t := t
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			items, err := t.rc.VFSQueue(qCtx)
+			if err != nil {
+				return
+			}
+			for _, it := range items {
+				if !it.Paused && !it.Uploading && it.Expiry > 0 {
+					_ = t.rc.VFSQueueSetExpiry(qCtx, it.ID, -1e9, false)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// HasLiveBusyFiles queries active mounts for open file handles or pending/in-progress uploads.
+func (m *Manager) HasLiveBusyFiles(ctx context.Context) (bool, string) {
+	m.mu.RLock()
+	type target struct {
+		letter string
+		rc     *RCClient
+		cached *VFSStatsResponse
+		state  HealthState
+	}
+	var targets []target
+	for _, id := range m.order {
+		if rt := m.mounts[id]; rt != nil && rt.State != StateStopped {
+			targets = append(targets, target{
+				letter: rt.Config.DriveLetter,
+				rc:     rt.rc,
+				cached: rt.VFSStats,
+				state:  rt.State,
+			})
+		}
+	}
+	m.mu.RUnlock()
+
+	type busyHit struct {
+		reason string
+	}
+	ch := make(chan busyHit, len(targets))
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		t := t
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st := t.cached
+			if t.rc != nil {
+				qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				live, err := t.rc.VFSStats(qCtx)
+				cancel()
+				if err == nil && live != nil {
+					st = live
+				}
+			}
+			if st == nil {
+				return
+			}
+			inProg, queued := 0, 0
+			if st.DiskCache != nil {
+				inProg = st.DiskCache.UploadsInProgress
+				queued = st.DiskCache.UploadsQueued
+			}
+			if st.InUse > 0 || inProg > 0 || queued > 0 {
+				ch <- busyHit{
+					reason: fmt.Sprintf("ổ %s đang bận (đang mở=%d, đang tải=%d, chờ=%d)", t.letter, st.InUse, inProg, queued),
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(ch)
+	for hit := range ch {
+		return true, hit.reason
+	}
+	return false, ""
+}
+
+// FlushAndShutdownAll flushes writeback queues, waits briefly for uploads, and closes all mounts without leaving orphan processes.
+func (m *Manager) FlushAndShutdownAll(ctx context.Context, forceOnBusy bool) map[string]error {
+	m.FlushQueues(ctx)
+
+	waitDeadline := time.Now().Add(8 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(waitDeadline) {
+		waitDeadline = dl
+	}
+	for time.Now().Before(waitDeadline) {
+		busy, _ := m.HasLiveBusyFiles(ctx)
+		if !busy {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break
+		case <-time.After(350 * time.Millisecond):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	errs := m.ShutdownAll(ctx, false)
+	if forceOnBusy && len(errs) > 0 {
+		for id := range errs {
+			forceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if fErr := m.StopMount(forceCtx, id, true); fErr == nil {
+				delete(errs, id)
+			} else {
+				errs[id] = fErr
+			}
+			cancel()
 		}
 	}
 	return errs
@@ -1748,6 +1973,7 @@ func (m *Manager) RemoveMount(ctx context.Context, mountID string, force, delete
 		return fmt.Errorf("không tìm thấy ổ đĩa %q", mountID)
 	}
 	remName := NormalizeRemoteSection(rt.Config.Remote)
+	mountLabel := strings.TrimSpace(rt.Config.Label)
 	cacheDir := strings.TrimSpace(rt.Config.CacheDir)
 	m.mu.RUnlock()
 
@@ -1776,6 +2002,11 @@ func (m *Manager) RemoveMount(ctx context.Context, mountID string, force, delete
 		_ = m.store.DeleteRemote(remName)
 	}
 	if clearCache && cacheDir != "" {
+		baseDir := m.quarantineBaseDir
+		if baseDir == "" {
+			baseDir = defaultQuarantineBaseDir(m.configPath)
+		}
+		_, _, _ = QuarantineDirtyCache(cacheDir, mountLabel, baseDir)
 		_ = os.RemoveAll(cacheDir)
 	}
 
@@ -1796,6 +2027,89 @@ func (m *Manager) RemoveMount(ctx context.Context, mountID string, force, delete
 	m.accounts.mu.Unlock()
 	m.BumpSeq()
 	return nil
+}
+
+func defaultQuarantineBaseDir(configPath string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		desktop := filepath.Join(home, "Desktop")
+		if st, stErr := os.Stat(desktop); stErr == nil && st.IsDir() {
+			return filepath.Join(desktop, "Cloud Drive - Tep chua dong bo")
+		}
+	}
+	baseDir := filepath.Dir(configPath)
+	if baseDir == "" || baseDir == "." {
+		baseDir = os.TempDir()
+	}
+	return filepath.Join(baseDir, "quarantine")
+}
+
+// QuarantineDirtyCache rescues dirty unsynced VFS cache files before cacheDir is deleted.
+func QuarantineDirtyCache(cacheDir, mountLabel, destBaseDir string) (string, int, error) {
+	metaRoot := filepath.Join(cacheDir, "vfsMeta")
+	dataRoot := filepath.Join(cacheDir, "vfs")
+	if _, err := os.Stat(metaRoot); err != nil {
+		return "", 0, nil
+	}
+
+	safeLabel := makeUniqueSlug(mountLabel, nil, "drive")
+	destRoot := filepath.Join(destBaseDir, safeLabel+"_"+time.Now().Format("20060102_150405"))
+	rescued := 0
+
+	walkErr := filepath.WalkDir(metaRoot, func(metaPath string, d os.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		raw, rErr := os.ReadFile(metaPath)
+		if rErr != nil {
+			return nil
+		}
+		var meta struct {
+			Dirty bool `json:"Dirty"`
+		}
+		if json.Unmarshal(raw, &meta) != nil || !meta.Dirty {
+			return nil
+		}
+		rel, relErr := filepath.Rel(metaRoot, metaPath)
+		if relErr != nil || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		srcData := filepath.Join(dataRoot, rel)
+		st, stErr := os.Stat(srcData)
+		if stErr != nil || st.IsDir() {
+			return nil
+		}
+		dstData := filepath.Join(destRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(dstData), 0700); err != nil {
+			return err
+		}
+		if err := copyFileToPath(srcData, dstData); err != nil {
+			return err
+		}
+		rescued++
+		return nil
+	})
+	if rescued == 0 {
+		return "", 0, walkErr
+	}
+	return destRoot, rescued, walkErr
+}
+
+func copyFileToPath(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // DisconnectAccount safely unmounts all drives owned by accountID and removes its remotes from rclone.conf.

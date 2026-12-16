@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -635,6 +637,30 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 	f()
 }
 
+// conflictCopyName builds a conflict-copy remote path preserving directory and extension.
+func conflictCopyName(remoteName string, now time.Time) string {
+	dir, base := path.Split(remoteName)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" {
+		stem = base
+		ext = ""
+	}
+	host, _ := os.Hostname()
+	var b strings.Builder
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	safeHost := b.String()
+	if safeHost == "" {
+		safeHost = "local"
+	}
+	return fmt.Sprintf("%s%s (conflict %s %s)%s", dir, stem, safeHost, now.Format("2006-01-02 150405"), ext)
+}
+
 // Store stores the local cache file to the remote object, returning
 // the new remote object. objOld is the old object if known.
 //
@@ -651,6 +677,44 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// Object has disappeared if cacheObj == nil
 	if cacheObj != nil {
 		o, name := item.o, item.name
+		if strings.EqualFold(item.c.opt.ConflictStrategy, "conflict-copy") && o != nil && item.info.Fingerprint != "" {
+			var remoteObj fs.Object
+			var getErr error
+			unlockMutexForCall(&item.mu, func() {
+				remoteObj, getErr = item.c.fremote.NewObject(ctx, name)
+			})
+			if getErr == nil && remoteObj != nil {
+				remoteFP := fs.Fingerprint(ctx, remoteObj, item.c.opt.FastFingerprint)
+				if remoteFP != "" && remoteFP != item.info.Fingerprint {
+					conflictName := conflictCopyName(name, time.Now())
+					var conflictObj fs.Object
+					unlockMutexForCall(&item.mu, func() {
+						conflictObj, err = operations.Copy(ctx, item.c.fremote, nil, conflictName, cacheObj)
+					})
+					if err != nil {
+						return fmt.Errorf("vfs cache: failed to transfer conflict copy to remote: %w", err)
+					}
+					if conflictObj != nil {
+						fs.Errorf(name, "vfs cache: conflict detected (remote modified); saved local changes as %q", conflictName)
+					}
+					item.o = remoteObj
+					item.info.Rs = nil
+					item.info.Dirty = false
+					item._updateFingerprint()
+					item._removeFile("conflict copy saved remotely")
+					if storeFn != nil {
+						item.mu.Unlock()
+						storeFn(remoteObj)
+						item.mu.Lock()
+					}
+					if saveErr := item._save(); saveErr != nil {
+						fs.Errorf(item.name, "vfs cache: failed to write metadata file: %v", saveErr)
+					}
+					return nil
+				}
+			}
+		}
+
 		unlockMutexForCall(&item.mu, func() {
 			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
 		})

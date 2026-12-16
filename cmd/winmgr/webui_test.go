@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -512,7 +513,11 @@ func TestWebUIMegaConnectAndFeedbackEndpoints(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	// MEGA connect endpoint validates and mounts cleanly via mocked probe.
+	var megaProc MountProcess
 	rcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/core/quit" && megaProc != nil {
+			_ = megaProc.Kill()
+		}
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer rcSrv.Close()
@@ -521,7 +526,8 @@ func TestWebUIMegaConnectAndFeedbackEndpoints(t *testing.T) {
 	}
 	mgr.freeDrivesFn = func(reserved []string) ([]string, error) { return []string{"M:"}, nil }
 	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
-		return newFakeProc(4502), nil
+		megaProc = newFakeProc(4502)
+		return megaProc, nil
 	}
 	total := int64(20 << 30)
 	used := int64(2 << 30)
@@ -532,4 +538,29 @@ func TestWebUIMegaConnectAndFeedbackEndpoints(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"provider":"mega"`)
 	assert.Contains(t, rec.Body.String(), `"drive_letter":"M:"`)
+
+	var connectOut struct {
+		Mount MountRuntime `json:"mount"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &connectOut))
+	rec = authedPost("/api/mega/reconnect", fmt.Sprintf(`{"mountId":%q,"email":"mega2@example.com","password":"newpw"}`, connectOut.Mount.Config.ID))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"account_email":"mega2@example.com"`)
+
+	// Reject path traversal in /api/mega/folders and attach subpath cleanly.
+	badFoldersReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:5588/api/mega/folders?remote="+url.QueryEscape(connectOut.Mount.Config.Remote)+"&path=../secret", nil)
+	badFoldersReq.Host = "127.0.0.1:5588"
+	for _, c := range cookies {
+		badFoldersReq.AddCookie(c)
+	}
+	badFoldersReq.Header.Set(sessionHeaderName, sessTok)
+	badFoldersRec := httptest.NewRecorder()
+	h.ServeHTTP(badFoldersRec, badFoldersReq)
+	assert.Equal(t, http.StatusBadRequest, badFoldersRec.Code)
+
+	mgr.freeDrivesFn = func(reserved []string) ([]string, error) { return []string{"W:"}, nil }
+	rec = authedPost("/api/mega/attach-sub", fmt.Sprintf(`{"remote":%q,"subpath":"Obsidian","driveLetter":"W:"}`, connectOut.Mount.Config.Remote))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"drive_letter":"W:"`)
+	assert.Contains(t, rec.Body.String(), `:Obsidian"`)
 }

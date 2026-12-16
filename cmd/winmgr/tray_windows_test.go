@@ -4,6 +4,7 @@ package main
 
 import (
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -57,4 +58,56 @@ func TestTrayStateLabel(t *testing.T) {
 	assert.Equal(t, "Cần đăng nhập lại", trayStateLabel(StateNeedsAuth))
 	assert.Equal(t, "Đã tạm tháo", trayStateLabel(StateStopped))
 	assert.Equal(t, "Đang kiểm tra", trayStateLabel(StateUnknown))
+}
+
+func TestTrayBalloonPolicyAndCooldown(t *testing.T) {
+	th := NewTrayHost(nil, nil, "127.0.0.1:5588", nil)
+	t0 := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+
+	nonCritical := AggregateSummary{
+		Color:         "yellow",
+		Reason:        `Y:: RC unavailable: Post "http://127.0.0.1:5573/vfs/stats": dial tcp connectex`,
+		TrayReason:    "Y: Đang kết nối lại bộ nhớ đệm nền...",
+		CriticalAlert: false,
+		AlertKey:      "yellow|rc_transient|y",
+	}
+	criticalRed := AggregateSummary{
+		Color:         "red",
+		Reason:        "X:: token expired",
+		TrayReason:    "X: Phiên đăng nhập hết hạn — mở Cloud Drive để đăng nhập lại.",
+		CriticalAlert: true,
+		AlertKey:      "red|NEEDS_AUTH|x",
+	}
+
+	// Default "critical" mode ignores transient yellow warnings completely.
+	_, _, emit := th.shouldEmitBalloon("critical", nonCritical, t0)
+	assert.False(t, emit)
+
+	// "off" suppresses every balloon including critical alerts.
+	_, _, emit = th.shouldEmitBalloon("off", criticalRed, t0)
+	assert.False(t, emit)
+
+	// "critical" allows actionable red alerts once, then deduplicates within cooldown.
+	body, flags, emit := th.shouldEmitBalloon("critical", criticalRed, t0)
+	assert.True(t, emit)
+	assert.Equal(t, uint32(niifError), flags)
+	assert.Equal(t, criticalRed.TrayReason, body)
+
+	_, _, emit = th.shouldEmitBalloon("critical", criticalRed, t0.Add(2*time.Minute))
+	assert.False(t, emit)
+
+	_, _, emit = th.shouldEmitBalloon("critical", criticalRed, t0.Add(11*time.Minute))
+	assert.True(t, emit)
+
+	// "all" enforces cooldown on normalized AlertKey even if raw Reason varies.
+	tAll := t0.Add(25 * time.Minute)
+	body, flags, emit = th.shouldEmitBalloon("all", nonCritical, tAll)
+	assert.True(t, emit)
+	assert.Equal(t, uint32(niifWarning), flags)
+	assert.Equal(t, nonCritical.TrayReason, body)
+
+	variantMsg := nonCritical
+	variantMsg.Reason = `Y:: RC unavailable: context deadline exceeded`
+	_, _, emit = th.shouldEmitBalloon("all", variantMsg, tAll.Add(2*time.Minute))
+	assert.False(t, emit)
 }

@@ -150,3 +150,14 @@ func TestUpdateManagerCheckVerifyAndRejectTamper(t *testing.T) {
 	assert.Contains(t, um2.Snapshot().Error, "SHA256")
 	assert.False(t, called)
 }
+
+func TestUpdateManagerRejectsApplyWhenBusy(t *testing.T) {
+	um := NewUpdateManager(nil)
+	um.SetBusyCheck(func(ctx context.Context) (bool, string) {
+		return true, "ổ X: đang bận (đang mở=1, đang tải=0, chờ=0)"
+	})
+	_, err := um.StartApply(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "không thể cập nhật lúc này")
+	assert.Contains(t, err.Error(), "ổ X: đang bận")
+}

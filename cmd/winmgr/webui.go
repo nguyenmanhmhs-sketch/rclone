@@ -95,6 +95,9 @@ func (wui *WebUI) Handler() http.Handler {
 	mux.Handle("/api/drives/available", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleAvailableDrives)))
 	mux.Handle("/api/mounts/attach", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountAttach)))
 	mux.Handle("/api/mega/connect", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMegaConnect)))
+	mux.Handle("/api/mega/reconnect", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMegaReconnect)))
+	mux.Handle("/api/mega/folders", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleMegaFolders)))
+	mux.Handle("/api/mega/attach-sub", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMegaAttachSub)))
 	mux.Handle("/api/feedback/compose", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleFeedbackCompose)))
 	mux.Handle("/api/feedback/open", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleFeedbackOpen)))
 	mux.Handle("/api/trash/open", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleTrashOpen)))
@@ -962,6 +965,72 @@ func (wui *WebUI) handleMegaConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt, err := wui.mgr.ConnectMegaMount(r.Context(), req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+}
+
+func (wui *WebUI) handleMegaReconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+	var req struct {
+		MountID string `json:"mountId"`
+		MegaConnectRequest
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "dữ liệu đăng nhập lại MEGA không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.MountID) == "" {
+		http.Error(w, "thiếu mã ổ đĩa cần đăng nhập lại", http.StatusBadRequest)
+		return
+	}
+	rt, err := wui.mgr.ReconnectMegaMount(r.Context(), req.MountID, req.MegaConnectRequest)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+}
+
+func (wui *WebUI) handleMegaFolders(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	remote := strings.TrimSpace(r.URL.Query().Get("remote"))
+	parentPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	folders, err := wui.mgr.ListMegaFolders(r.Context(), remote, parentPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"folders": folders})
+}
+
+func (wui *WebUI) handleMegaAttachSub(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+	var req AttachMegaSubpathRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "dữ liệu gắn thư mục MEGA không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	rt, err := wui.mgr.AttachMegaSubpath(r.Context(), req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return

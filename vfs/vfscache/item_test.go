@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -868,4 +869,52 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	n, err = item.ReadAt(buf, 0)
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(buf[:n]))
+}
+
+func TestItemConflictCopyPreservesBothVersions(t *testing.T) {
+	ctx := context.Background()
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.CachePollInterval = 0
+	opt.WriteBack = fs.Duration(10 * time.Millisecond)
+	opt.HandleCaching = 0
+	opt.ConflictStrategy = "conflict-copy"
+	r, c := newTestCacheOpt(t, opt)
+
+	_, obj, item := newFile(t, r, c, "docs/report.txt")
+	require.NoError(t, item.Open(obj))
+	_, err := item.WriteAt([]byte("local-edit"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Truncate(int64(len("local-edit"))))
+
+	// Simulate another user modifying the same file on the remote while local edits are dirty.
+	r.WriteObject(ctx, "docs/report.txt", "remote-edit-from-teammate", time.Now().Add(time.Minute))
+
+	var storedObj fs.Object
+	require.NoError(t, item.Close(func(o fs.Object) {
+		storedObj = o
+	}))
+
+	// Wait for writeback to complete.
+	require.Eventually(t, func() bool {
+		return !item.IsDirty()
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Remote original must retain teammate's version untouched.
+	checkObject(t, r, "docs/report.txt", "remote-edit-from-teammate")
+	require.NotNil(t, storedObj)
+	assert.Equal(t, "docs/report.txt", storedObj.Remote())
+
+	// A conflict copy carrying local-edit must exist alongside docs/report.txt.
+	entries, err := r.Fremote.List(ctx, "docs")
+	require.NoError(t, err)
+	var conflictName string
+	for _, e := range entries {
+		if o, ok := e.(fs.Object); ok && strings.Contains(o.Remote(), " (conflict ") && strings.HasSuffix(o.Remote(), ").txt") {
+			conflictName = o.Remote()
+			break
+		}
+	}
+	require.NotEmpty(t, conflictName, "expected conflict copy in docs/")
+	checkObject(t, r, conflictName, "local-edit")
 }

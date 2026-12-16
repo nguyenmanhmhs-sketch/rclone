@@ -28,15 +28,28 @@ type Config struct {
 	Mounts  []MountConfig `json:"mounts"`
 }
 
-// ManagerConfig configures the control plane HTTP server, health checks, and shutdown behavior.
+// ManagerConfig configures the control plane HTTP server, health checks, notifications, and shutdown behavior.
 type ManagerConfig struct {
-	ListenAddr      string `json:"listen_addr"`
-	SessionTTL      string `json:"session_ttl"`
-	PairingTTL      string `json:"pairing_ttl"`
-	MaxLogLines     int    `json:"max_log_lines"`
-	HealthInterval  string `json:"health_interval"`
-	ShutdownTimeout string `json:"shutdown_timeout"`
-	RCHtpasswdPath  string `json:"rc_htpasswd_path"`
+	ListenAddr        string `json:"listen_addr"`
+	SessionTTL        string `json:"session_ttl"`
+	PairingTTL        string `json:"pairing_ttl"`
+	MaxLogLines       int    `json:"max_log_lines"`
+	HealthInterval    string `json:"health_interval"`
+	ShutdownTimeout   string `json:"shutdown_timeout"`
+	RCHtpasswdPath    string `json:"rc_htpasswd_path"`
+	TrayNotifications string `json:"tray_notifications,omitempty"`
+}
+
+// TrayNotificationMode returns the effective tray balloon policy ("critical", "all", or "off").
+func (mc ManagerConfig) TrayNotificationMode() string {
+	switch strings.ToLower(strings.TrimSpace(mc.TrayNotifications)) {
+	case "off", "none":
+		return "off"
+	case "all":
+		return "all"
+	default:
+		return "critical"
+	}
 }
 
 // MountConfig defines one managed rclone mount instance without storing any secrets.
@@ -91,6 +104,11 @@ func (c *Config) Validate() error {
 	}
 	if err := validateLoopbackAddr(c.Manager.ListenAddr); err != nil {
 		return fmt.Errorf("manager.listen_addr: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Manager.TrayNotifications)) {
+	case "", "critical", "all", "off":
+	default:
+		return fmt.Errorf("manager.tray_notifications: unsupported mode %q", c.Manager.TrayNotifications)
 	}
 	seenIDs := make(map[string]bool)
 	seenDrives := make(map[string]bool)
@@ -361,6 +379,9 @@ func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, s
 	}
 	if m.RecycleBin && supports("--vfs-recycle-bin") {
 		args = append(args, "--vfs-recycle-bin")
+	}
+	if supports("--vfs-conflict-strategy") {
+		args = append(args, "--vfs-conflict-strategy", "conflict-copy")
 	}
 	if isOneDriveProvider(m.Provider) {
 		if m.NoVersions {

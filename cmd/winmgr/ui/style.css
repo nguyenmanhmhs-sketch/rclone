@@ -238,7 +238,7 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
   width: 100%;
   color: var(--text);
 }
-.pop-acc-item.selected { border-color: var(--primary); }
+.pop-acc-item.selected, .lib-row.selected { border-color: var(--primary); }
 .pop-acc-meta { flex: 1; min-width: 0; }
 .pop-acc-meta strong { display: block; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pop-acc-meta span { display: block; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

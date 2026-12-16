@@ -165,6 +165,11 @@ func AcquireSingleInstanceMutex() (windows.Handle, bool, error) {
 	return h, true, nil
 }
 
+const (
+	trayBalloonGlobalCooldown = 60 * time.Second
+	trayBalloonKeyCooldown    = 10 * time.Minute
+)
+
 // TrayHost runs the Win32 notification icon, menu, and tray pairing prompt.
 type TrayHost struct {
 	mgr        *Manager
@@ -172,24 +177,27 @@ type TrayHost struct {
 	listenAddr string
 	onQuit     func()
 
-	mu            sync.Mutex
-	hwnd          windows.Handle
-	taskbarMsgID  uint32
-	icons         map[string]windows.Handle
-	lastTrayKey   string
-	lastBalloon   string
-	pendingPairID string
-	pendingCode   string
+	mu               sync.Mutex
+	hwnd             windows.Handle
+	taskbarMsgID     uint32
+	icons            map[string]windows.Handle
+	lastTrayKey      string
+	lastBalloon      string
+	lastBalloonAt    time.Time
+	lastBalloonByKey map[string]time.Time
+	pendingPairID    string
+	pendingCode      string
 }
 
 // NewTrayHost creates a Win32 TrayHost wired to Manager and SecurityManager.
 func NewTrayHost(mgr *Manager, sec *SecurityManager, listenAddr string, onQuit func()) *TrayHost {
 	return &TrayHost{
-		mgr:        mgr,
-		sec:        sec,
-		listenAddr: listenAddr,
-		onQuit:     onQuit,
-		icons:      make(map[string]windows.Handle),
+		mgr:              mgr,
+		sec:              sec,
+		listenAddr:       listenAddr,
+		onQuit:           onQuit,
+		icons:            make(map[string]windows.Handle),
+		lastBalloonByKey: make(map[string]time.Time),
 	}
 }
 
@@ -329,7 +337,7 @@ func (th *TrayHost) wndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uin
 			}
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				errs := th.mgr.ShutdownAll(ctx, false)
+				errs := th.mgr.FlushAndShutdownAll(ctx, false)
 				cancel()
 				if len(errs) == 0 && procShutdownBlockDestr.Find() == nil {
 					_, _, _ = procShutdownBlockDestr.Call(uintptr(hwnd))
@@ -468,24 +476,14 @@ func (th *TrayHost) applyNotifyIcon(action uint32, allowBalloon bool) {
 
 	trayKey := summary.Color + "|" + summary.Label
 	balloonWanted := false
-	if allowBalloon && (summary.Color == "red" || summary.Color == "yellow") {
-		msgKey := summary.Color + "|" + summary.Reason
-		th.mu.Lock()
-		changed := msgKey != th.lastBalloon
-		if changed {
-			th.lastBalloon = msgKey
-		}
-		th.mu.Unlock()
-		if changed && summary.Reason != "" {
+	if allowBalloon {
+		mode := th.mgr.TrayNotificationMode()
+		if body, infoFlags, emit := th.shouldEmitBalloon(mode, summary, time.Now()); emit {
 			balloonWanted = true
 			nid.uFlags |= nifInfo
-			if summary.Color == "red" {
-				nid.dwInfoFlags = niifError
-			} else {
-				nid.dwInfoFlags = niifWarning
-			}
+			nid.dwInfoFlags = infoFlags
 			copyUTF16(nid.szInfoTitle[:], "Cloud Drive")
-			copyUTF16(nid.szInfo[:], summary.Reason)
+			copyUTF16(nid.szInfo[:], body)
 		}
 	}
 
@@ -502,20 +500,55 @@ func (th *TrayHost) applyNotifyIcon(action uint32, allowBalloon bool) {
 	_, _, _ = procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
 }
 
+func (th *TrayHost) shouldEmitBalloon(mode string, summary AggregateSummary, now time.Time) (string, uint32, bool) {
+	if mode == "off" || (summary.Color != "red" && summary.Color != "yellow") {
+		return "", 0, false
+	}
+	if mode != "all" && !summary.CriticalAlert {
+		return "", 0, false
+	}
+	body := strings.TrimSpace(summary.TrayReason)
+	if body == "" {
+		body = strings.TrimSpace(summary.Reason)
+	}
+	if body == "" {
+		return "", 0, false
+	}
+	key := strings.TrimSpace(summary.AlertKey)
+	if key == "" {
+		key = summary.Color + "|" + summary.Reason
+	}
+
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if th.lastBalloonByKey == nil {
+		th.lastBalloonByKey = make(map[string]time.Time)
+	}
+	if !summary.CriticalAlert && !th.lastBalloonAt.IsZero() && now.Sub(th.lastBalloonAt) < trayBalloonGlobalCooldown {
+		return "", 0, false
+	}
+	if prevAt, ok := th.lastBalloonByKey[key]; ok && now.Sub(prevAt) < trayBalloonKeyCooldown {
+		return "", 0, false
+	}
+	th.lastBalloon = key
+	th.lastBalloonAt = now
+	th.lastBalloonByKey[key] = now
+
+	infoFlags := uint32(niifWarning)
+	if summary.Color == "red" {
+		infoFlags = niifError
+	}
+	return body, infoFlags, true
+}
+
 func (th *TrayHost) hasBusyTransfers() bool {
 	if th.mgr == nil {
 		return false
 	}
-	_, runtimes, summary := th.mgr.Snapshot()
-	if summary.Uploading > 0 || summary.Queued > 0 {
-		return true
-	}
-	for _, rt := range runtimes {
-		if rt.VFSStats != nil && rt.VFSStats.InUse > 0 {
-			return true
-		}
-	}
-	return false
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	busy, _ := th.mgr.HasLiveBusyFiles(ctx)
+	return busy
 }
 
 func trayStateLabel(st HealthState) string {
