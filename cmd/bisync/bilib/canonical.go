@@ -3,11 +3,14 @@ package bilib
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
@@ -71,7 +74,7 @@ func BasePath(ctx context.Context, workDir string, fs1, fs2 fs.Fs) string {
 	listing2 := suffixedBasePath + ".path2.lst"
 
 	sessionName := SessionName(fs1, fs2)
-	basePath := filepath.Join(workDir, sessionName)
+	basePath := filepath.Join(workDir, safeSessionFileName(workDir, sessionName))
 
 	// Normalize to non-canonical version for overridden configs
 	// to ensure that backend-specific flags don't change the listing filename.
@@ -94,4 +97,74 @@ func BasePath(ctx context.Context, workDir string, fs1, fs2 fs.Fs) string {
 		}
 	}
 	return basePath
+}
+
+const (
+	maxSessionComponentLen = 220 // leaves room for bisync suffixes like .path1.lst-dry-new (18 chars)
+	maxWindowsBasePathLen  = 241 // keeps BasePath + .path1.lst-dry-new (18 chars) under Windows 260-char MAX_PATH
+)
+
+func safeSessionFileName(workDir, sessionName string) string {
+	maxFullPath := 0
+	if runtime.GOOS == "windows" {
+		maxFullPath = maxWindowsBasePathLen
+	}
+	return truncateSessionName(workDir, sessionName, maxSessionComponentLen, maxFullPath)
+}
+
+func truncateSessionName(workDir, sessionName string, maxComponent, maxFullPath int) string {
+	maxBytes := maxComponent
+	if maxFullPath > 0 {
+		// Windows MAX_PATH counts UTF-16 code units, not UTF-8 bytes.
+		availUnits := maxFullPath - utf16Len(workDir) - 1
+		if availUnits < maxBytes {
+			// Cap byte budget to availUnits (ASCII-safe upper bound for UTF-16 count).
+			maxBytes = availUnits
+		}
+	}
+	needsTrunc := maxBytes <= 0 || len(sessionName) > maxComponent
+	if !needsTrunc && maxFullPath > 0 {
+		totalUnits := utf16Len(workDir) + 1 + utf16Len(sessionName)
+		needsTrunc = totalUnits > maxFullPath
+	}
+	if needsTrunc {
+		sum := sha256.Sum256([]byte(sessionName))
+		hash := hex.EncodeToString(sum[:8])
+		suffix := "_" + hash
+		if maxBytes <= len(suffix) {
+			return hash
+		}
+		prefix := sliceUTF8Prefix(sessionName, maxBytes-len(suffix))
+		return prefix + suffix
+	}
+	return sessionName
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if l := utf16.RuneLen(r); l > 0 {
+			n += l
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func sliceUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }
