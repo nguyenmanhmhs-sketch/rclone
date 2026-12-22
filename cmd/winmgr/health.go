@@ -9,8 +9,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+)
+
+var (
+	authTokenErrRe = regexp.MustCompile(`(?i)\b(esid|ebadsid|eaccess|invalid_grant|invalid_credentials|invalid_client|expired_token)\b`)
+	http401ErrRe   = regexp.MustCompile(`(?i)(?:status|http|error|code)[^0-9\n]{0,6}\b401\b|\b401\s+unauthorized\b`)
 )
 
 // HealthState identifies the operational state of one managed rclone mount.
@@ -77,13 +83,13 @@ func isAuthErrorText(msg string) bool {
 		return false
 	}
 	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "esid") ||
-		strings.Contains(lower, "ebadsid") ||
-		strings.Contains(lower, "eaccess") ||
+	return authTokenErrRe.MatchString(lower) ||
+		http401ErrRe.MatchString(lower) ||
 		strings.Contains(lower, "session expired") ||
+		strings.Contains(lower, "token has been expired or revoked") ||
 		strings.Contains(lower, "invalid password") ||
-		strings.Contains(lower, "unauthorized") ||
-		strings.Contains(lower, "401")
+		strings.Contains(lower, "unauthenticated") ||
+		strings.Contains(lower, "unauthorized")
 }
 
 // Check evaluates one running mount without masking RC loss or paused queue failures.
@@ -215,14 +221,6 @@ func (hc *HealthChecker) Check(ctx context.Context, cfg MountConfig, rc *RCClien
 			res.AuthErrors++
 		} else if kind == "locked" {
 			res.LockedErrors++
-		}
-	}
-	if res.AuthErrors == 0 {
-		for _, tr := range res.Transferred {
-			if tr.Error != "" && isAuthErrorText(tr.Error) {
-				res.AuthErrors++
-				break
-			}
 		}
 	}
 

@@ -1037,3 +1037,16 @@ func TestStartupGraceAndTransientPollDebounce(t *testing.T) {
 	assert.False(t, summary.CriticalAlert)
 	assert.Contains(t, summary.TrayReason, "Y:")
 }
+
+func TestIsAuthErrorTextStrictMatching(t *testing.T) {
+	assert.True(t, isAuthErrorText("ESID session invalid"))
+	assert.True(t, isAuthErrorText("EBADSID"))
+	assert.True(t, isAuthErrorText("HTTP 401 Unauthorized"))
+	assert.True(t, isAuthErrorText("error: invalid_grant"))
+	assert.True(t, isAuthErrorText("token has been expired or revoked"))
+
+	// Substrings inside normal filenames or words must NOT trigger NEEDS_AUTH.
+	assert.False(t, isAuthErrorText("president_report_4012.docx: conflict detected"))
+	assert.False(t, isAuthErrorText("file_401.docx: upload canceled"))
+	assert.False(t, isAuthErrorText("beside/doc.txt: network timeout"))
+}

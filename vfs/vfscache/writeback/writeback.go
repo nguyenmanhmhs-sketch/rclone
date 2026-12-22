@@ -26,6 +26,9 @@ const (
 var (
 	sanitizeBearerRe = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*`)
 	sanitizeQueryRe  = regexp.MustCompile(`(?i)((?:tempauth|sig|code|access_token|refresh_token|client_secret)=)([^&\s"']+)`)
+	wbAuthCodeRe     = regexp.MustCompile(`(?i)(?:status|http|error|code)[^0-9\n]{0,6}\b401\b|\b401\s+unauthorized\b|\b(esid|ebadsid|expired_token|invalid_grant|invalid_credentials)\b`)
+	wbLockedCodeRe   = regexp.MustCompile(`(?i)\b423\b|resourcelocked`)
+	wbPermDeniedRe   = regexp.MustCompile(`(?i)(?:status|http|error|code)[^0-9\n]{0,6}\b403\b|\b403\s+forbidden\b`)
 )
 
 // PutFn is the interface that item provides to store the data
@@ -609,12 +612,16 @@ func (wb *WriteBack) SetExpiry(id Handle, expiry time.Time, relative time.Durati
 func classifyWriteBackError(err error) string {
 	msg := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(msg, "resourcelocked") || strings.Contains(msg, "423"):
+	case wbLockedCodeRe.MatchString(msg):
 		return "locked"
-	case strings.Contains(msg, "401") || strings.Contains(msg, "403") ||
-		strings.Contains(msg, "expired_token") || strings.Contains(msg, "access denied") ||
-		strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "unauthorized"):
+	case wbAuthCodeRe.MatchString(msg) ||
+		strings.Contains(msg, "unauthenticated") ||
+		strings.Contains(msg, "unauthorized") ||
+		strings.Contains(msg, "session expired"):
 		return "auth"
+	case wbPermDeniedRe.MatchString(msg) || strings.Contains(msg, "access denied"):
+		// Permission/read-only 403 on a single file does not mean the drive session expired.
+		return "permanent"
 	case fserrors.IsNoRetryError(err) || fserrors.IsFatalError(err) ||
 		strings.Contains(msg, "pathistoolong") || strings.Contains(msg, "invalidrequest") ||
 		strings.Contains(msg, "invalidchars") || strings.Contains(msg, "namealreadyexists"):

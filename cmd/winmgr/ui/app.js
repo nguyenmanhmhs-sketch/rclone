@@ -720,6 +720,27 @@ function renderHome() {
   const q = state.searchQuery.trim().toLowerCase();
   const accounts = (state.latest && state.latest.accounts) || [];
   const allMounts = mounts || [];
+  const authMount = allMounts.find((m) => m.state === "NEEDS_AUTH");
+
+  const heroActions = el("hero-actions");
+  if (heroActions) {
+    heroActions.replaceChildren();
+    if (authMount) {
+      const isMegaAuth = (authMount.config.provider || "").toLowerCase() === "mega";
+      const hb = document.createElement("button");
+      hb.type = "button";
+      hb.className = "btn small primary";
+      hb.textContent = isMegaAuth ? t("btn.reauthMega") : t("btn.reauthDrive");
+      hb.onclick = () => {
+        if (isMegaAuth) {
+          openMegaModal(authMount);
+        } else {
+          startBrowserOAuth("", authMount.config.remote);
+        }
+      };
+      heroActions.append(hb);
+    }
+  }
   const hiddenCount = allMounts.filter((m) => !!m.config.hidden).length;
   const filtered = allMounts.filter((m) => {
     if (!q && m.config.hidden && !state.showHidden) return false;
@@ -889,29 +910,34 @@ function renderHome() {
       btnRemove.onclick = () => removeMountWithConfirm(m);
 
       acts.append(btnOpen, btnRename, btnLetter, btnToggle, btnRemove);
-      if ((m.config.provider || "").toLowerCase() === "mega") {
-        if (!m.config.remote || String(m.config.remote).trim().endsWith(":")) {
-          const btnSub = document.createElement("button");
-          btnSub.type = "button";
-          btnSub.className = "btn small";
-          btnSub.textContent = t("btn.megaSub");
-          btnSub.onclick = () => {
-            state.selectedPopoverTarget = "mega:" + m.config.id;
-            switchView("cloud");
-            renderCloudExplorer(true);
-            const remSec = remoteSectionName(m.config.remote);
-            if (remSec) loadMegaFolders(remSec).catch(() => {});
-          };
-          acts.prepend(btnSub);
-        }
-        if (m.state === "NEEDS_AUTH" || m.state === "FAILED") {
-          const btnReauth = document.createElement("button");
-          btnReauth.type = "button";
-          btnReauth.className = "btn small primary";
-          btnReauth.textContent = t("btn.reauthMega");
-          btnReauth.onclick = () => openMegaModal(m);
-          acts.prepend(btnReauth);
-        }
+      const isMegaMount = (m.config.provider || "").toLowerCase() === "mega";
+      if (isMegaMount && (!m.config.remote || String(m.config.remote).trim().endsWith(":"))) {
+        const btnSub = document.createElement("button");
+        btnSub.type = "button";
+        btnSub.className = "btn small";
+        btnSub.textContent = t("btn.megaSub");
+        btnSub.onclick = () => {
+          state.selectedPopoverTarget = "mega:" + m.config.id;
+          switchView("cloud");
+          renderCloudExplorer(true);
+          const remSec = remoteSectionName(m.config.remote);
+          if (remSec) loadMegaFolders(remSec).catch(() => {});
+        };
+        acts.prepend(btnSub);
+      }
+      if (m.state === "NEEDS_AUTH" || (isMegaMount && m.state === "FAILED")) {
+        const btnReauth = document.createElement("button");
+        btnReauth.type = "button";
+        btnReauth.className = "btn small primary";
+        btnReauth.textContent = isMegaMount ? t("btn.reauthMega") : t("btn.reauthDrive");
+        btnReauth.onclick = () => {
+          if (isMegaMount) {
+            openMegaModal(m);
+          } else {
+            startBrowserOAuth("", m.config.remote);
+          }
+        };
+        acts.prepend(btnReauth);
       }
 
       const foot = document.createElement("div");
@@ -967,22 +993,28 @@ function renderHome() {
   }
 
   // Right notice card
-  const authMount = (mounts || []).find((m) => m.state === "NEEDS_AUTH");
   const unmountedAcc = accounts.find((a) => !a.mountIds || a.mountIds.length === 0);
   const pausedCount = summary.paused || 0;
   const nAct = el("notice-actions");
   nAct.replaceChildren();
   if (authMount) {
-    el("notice-title").textContent = t("home.noticeAuthTitle");
-    el("notice-desc").textContent = t("home.noticeAuthDesc", {
+    const isMegaAuth = (authMount.config.provider || "").toLowerCase() === "mega";
+    el("notice-title").textContent = t(isMegaAuth ? "home.noticeAuthMegaTitle" : "home.noticeAuthTitle");
+    el("notice-desc").textContent = t(isMegaAuth ? "home.noticeAuthMegaDesc" : "home.noticeAuthDesc", {
       letter: authMount.config.drive_letter,
       label: displayMountLabel(authMount),
     });
     const b = document.createElement("button");
     b.type = "button";
     b.className = "btn small primary";
-    b.textContent = t("home.noticeAuthBtn");
-    b.onclick = () => startBrowserOAuth("", authMount.config.remote);
+    b.textContent = t(isMegaAuth ? "home.noticeAuthMegaBtn" : "home.noticeAuthBtn");
+    b.onclick = () => {
+      if (isMegaAuth) {
+        openMegaModal(authMount);
+      } else {
+        startBrowserOAuth("", authMount.config.remote);
+      }
+    };
     nAct.append(b);
   } else if (pausedCount > 0) {
     el("notice-title").textContent = t("home.noticePausedTitle", { count: pausedCount });
