@@ -113,6 +113,8 @@ require (
 	storj.io/uplink v1.14.5
 )
 
+replace github.com/t3rm1n4l/go-mega => ./third_party/go-mega
+
 require (
 	cloud.google.com/go/auth v0.24.1-0.20261001053825-dbc26066f70a // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.0 // indirect

@@ -1182,7 +1182,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if size < 0 {
 		return errors.New("mega backend can't upload a file of unknown length")
 	}
-	//modTime := src.ModTime(ctx)
+	modTime := src.ModTime(ctx)
 	remote := o.Remote()
 
 	// Create the parent directory
@@ -1227,7 +1227,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	// Finish the upload
 	var info *mega.Node
 	err = o.fs.pacer.Call(func() (bool, error) {
-		info, err = u.Finish()
+		info, err = u.FinishWithModTime(modTime)
 		return shouldRetry(ctx, err)
 	})
 	if err != nil {
@@ -1268,6 +1268,200 @@ func (o *Object) ID() string {
 	return o.info.GetHash()
 }
 
+// Command runs backend-specific commands.
+//
+// Supported commands:
+//
+//	repair-fingerprints [subpath] [-o dry_run=true] [-o verify=true] [-o limit=N]
+//
+// Scans files under the remote root (or subpath) and populates missing MEGA
+// FileFingerprint ("c") attributes in place without re-uploading file data.
+func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[string]string) (any, error) {
+	switch name {
+	case "repair-fingerprints":
+		return f.cmdRepairFingerprints(ctx, arg, opt)
+	default:
+		return nil, fs.ErrorCommandNotFound
+	}
+}
+
+type repairFingerprintsReport struct {
+	Root           string   `json:"root"`
+	DryRun         bool     `json:"dry_run"`
+	Scanned        int      `json:"scanned"`
+	AlreadyOK      int      `json:"already_ok"`
+	Missing        int      `json:"missing"`
+	Repaired       int      `json:"repaired"`
+	Failed         int      `json:"failed"`
+	VerifyChecked  int      `json:"verify_checked,omitempty"`
+	VerifyMatch    int      `json:"verify_match,omitempty"`
+	VerifyMismatch int      `json:"verify_mismatch,omitempty"`
+	VerifySample   []string `json:"verify_sample,omitempty"`
+	Errors         []string `json:"errors,omitempty"`
+}
+
+func (f *Fs) cmdRepairFingerprints(ctx context.Context, arg []string, opt map[string]string) (any, error) {
+	subpath := ""
+	if len(arg) > 0 {
+		subpath = strings.Trim(arg[0], "/")
+	}
+	dryRun := strings.EqualFold(opt["dry_run"], "true") || opt["dry_run"] == "1"
+	verify := strings.EqualFold(opt["verify"], "true") || opt["verify"] == "1"
+	limit := 0
+	if raw := strings.TrimSpace(opt["limit"]); raw != "" {
+		_, _ = fmt.Sscanf(raw, "%d", &limit)
+	}
+
+	rootNode, err := f.lookupDir(ctx, subpath)
+	if err != nil {
+		return nil, err
+	}
+
+	type fileEntry struct {
+		path string
+		node *mega.Node
+	}
+	var files []fileEntry
+	var walk func(dir *mega.Node, prefix string) error
+	walk = func(dir *mega.Node, prefix string) error {
+		children, err := f.srv.FS.GetChildren(dir)
+		if err != nil {
+			return err
+		}
+		for _, ch := range children {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			chName := f.opt.Enc.ToStandardName(ch.GetName())
+			fullPath := chName
+			if prefix != "" {
+				fullPath = prefix + "/" + chName
+			}
+			switch ch.GetType() {
+			case mega.FILE:
+				files = append(files, fileEntry{path: fullPath, node: ch})
+			case mega.FOLDER:
+				if err := walk(ch, fullPath); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(rootNode, subpath); err != nil {
+		return nil, err
+	}
+
+	rep := &repairFingerprintsReport{
+		Root:   path.Join(f.root, subpath),
+		DryRun: dryRun,
+	}
+	var toRepair []fileEntry
+	for _, fe := range files {
+		if ctx.Err() != nil {
+			return rep, ctx.Err()
+		}
+		rep.Scanned++
+		existingFP := fe.node.GetFingerprint()
+		if existingFP != "" {
+			rep.AlreadyOK++
+			if verify && (limit <= 0 || rep.VerifyChecked < limit) {
+				rep.VerifyChecked++
+				var computed string
+				err := f.pacer.Call(func() (bool, error) {
+					computed, err = f.srv.ComputeNodeFingerprint(fe.node)
+					return shouldRetry(ctx, err)
+				})
+				if err != nil {
+					rep.Failed++
+					if len(rep.Errors) < 20 {
+						rep.Errors = append(rep.Errors, fmt.Sprintf("%s: verify compute: %v", fe.path, err))
+					}
+					continue
+				}
+				if computed == existingFP {
+					rep.VerifyMatch++
+				} else {
+					rep.VerifyMismatch++
+					if len(rep.VerifySample) < 10 {
+						rep.VerifySample = append(rep.VerifySample, fmt.Sprintf("%s: got=%s want=%s size=%d ts=%d", fe.path, computed, existingFP, fe.node.GetSize(), fe.node.GetTimeStamp().Unix()))
+					}
+				}
+			}
+			continue
+		}
+
+		rep.Missing++
+		if dryRun {
+			continue
+		}
+		if limit > 0 && len(toRepair) >= limit {
+			continue
+		}
+		toRepair = append(toRepair, fe)
+	}
+
+	if len(toRepair) > 0 {
+		var (
+			mu sync.Mutex
+			wg sync.WaitGroup
+		)
+		jobs := make(chan fileEntry, len(toRepair))
+		for _, fe := range toRepair {
+			jobs <- fe
+		}
+		close(jobs)
+		workers := 4
+		if len(toRepair) < workers {
+			workers = len(toRepair)
+		}
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for fe := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					var fp string
+					err := f.pacer.Call(func() (bool, error) {
+						var cErr error
+						fp, cErr = f.srv.ComputeNodeFingerprint(fe.node)
+						return shouldRetry(ctx, cErr)
+					})
+					if err != nil {
+						mu.Lock()
+						rep.Failed++
+						if len(rep.Errors) < 20 {
+							rep.Errors = append(rep.Errors, fmt.Sprintf("%s: compute: %v", fe.path, err))
+						}
+						mu.Unlock()
+						continue
+					}
+					err = f.pacer.Call(func() (bool, error) {
+						return shouldRetry(ctx, f.srv.SetNodeFingerprint(fe.node, fp))
+					})
+					mu.Lock()
+					if err != nil {
+						rep.Failed++
+						if len(rep.Errors) < 20 {
+							rep.Errors = append(rep.Errors, fmt.Sprintf("%s: update: %v", fe.path, err))
+						}
+					} else {
+						rep.Repaired++
+						if rep.Repaired%50 == 0 || rep.Repaired == len(toRepair) {
+							fs.Infof(f, "repair-fingerprints progress: %d/%d repaired (%d failed)", rep.Repaired, len(toRepair), rep.Failed)
+						}
+					}
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	return rep, nil
+}
+
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs              = (*Fs)(nil)
@@ -1279,6 +1473,7 @@ var (
 	_ fs.PublicLinker    = (*Fs)(nil)
 	_ fs.MergeDirser     = (*Fs)(nil)
 	_ fs.Abouter         = (*Fs)(nil)
+	_ fs.Commander       = (*Fs)(nil)
 	_ fs.Object          = (*Object)(nil)
 	_ fs.IDer            = (*Object)(nil)
 )
