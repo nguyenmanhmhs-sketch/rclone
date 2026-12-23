@@ -66,6 +66,7 @@
       <button id="btn-popover-add-account" type="button" class="pill-action left" data-i18n="pop.addMicrosoft">+ Thêm Microsoft</button>
       <button id="btn-popover-add-mega" type="button" class="pill-action right" data-i18n="pop.addMega">+ Thêm MEGA.nz</button>
     </div>
+    <button id="btn-popover-add-gdrive" type="button" class="pill-action full-pill" data-i18n="pop.addGDrive">+ Thêm Google Drive</button>
     <button id="btn-popover-disconnect" type="button" class="pill-action full-pill hidden" data-i18n="pop.disconnect">Ngắt kết nối tài khoản đang chọn</button>
     <div id="pop-quota-card" class="quota-card hidden">
       <div class="row-between">
@@ -120,7 +121,8 @@
         </button>
       </nav>
 
-      <div class="sidebar-foot">
+      <div class="sidebar-foot stack">
+        <button id="btn-stop-all" type="button" class="btn small full-width" data-i18n="nav.stopAll">Ngắt tất cả ổ</button>
         <button id="btn-quit" type="button" class="btn small danger full-width" data-i18n="nav.quitAll">Thoát ứng dụng</button>
       </div>
     </aside>
@@ -136,6 +138,7 @@
             <small id="upd-banner-sub" class="muted"></small>
           </div>
           <div class="row-gap">
+            <button id="btn-banner-stop-all" type="button" class="btn small" data-i18n="nav.stopAll">Ngắt tất cả ổ</button>
             <button id="btn-banner-update" type="button" class="btn small primary" data-i18n="upd.applyShort">Cập nhật ngay</button>
             <button id="btn-banner-details" type="button" class="btn small" data-i18n="upd.detailsBtn">Chi tiết</button>
           </div>
@@ -193,9 +196,18 @@
             <div class="row-gap">
               <select id="cloud-account-select" class="account-select"></select>
               <button id="btn-cloud-add-account" type="button" class="btn primary" data-i18n="cloud.addAccountBtn">+ Thêm tài khoản Microsoft</button>
+              <button id="btn-cloud-add-gdrive" type="button" class="btn" data-i18n="cloud.addGDriveBtn">+ Thêm Google Drive</button>
               <button id="btn-cloud-add-mega" type="button" class="btn" data-i18n="cloud.addMegaBtn">+ Kết nối MEGA.nz</button>
             </div>
           </div>
+        </div>
+
+        <div id="cloud-gdrive-card" class="card stack hidden">
+          <div class="row-between wrap">
+            <h3 data-i18n="gdrive.sectionTitle">Google Drive đã kết nối</h3>
+            <button id="btn-cloud-gdrive-another" type="button" class="btn small" data-i18n="cloud.addGDriveBtn">+ Thêm Google Drive</button>
+          </div>
+          <div id="cloud-gdrive-list" class="stack"></div>
         </div>
 
         <div id="cloud-mega-card" class="card stack hidden">
@@ -220,6 +232,7 @@
           <p class="muted" data-i18n="cloud.emptyDesc">Bấm nút bên dưới để tự động mở trình duyệt và chọn tài khoản Microsoft (OneDrive cá nhân, doanh nghiệp hoặc SharePoint trường/công ty).</p>
           <div class="row-gap wrap">
             <button id="btn-empty-oauth" type="button" class="btn primary" data-i18n="cloud.emptyBtn">Mở trình duyệt đăng nhập Microsoft</button>
+            <button id="btn-empty-gdrive" type="button" class="btn" data-i18n="cloud.addGDriveBtn">+ Thêm Google Drive</button>
             <button id="btn-empty-mega" type="button" class="btn" data-i18n="cloud.addMegaBtn">+ Kết nối MEGA.nz</button>
           </div>
         </div>
@@ -444,6 +457,34 @@
             <pre id="log-lines" class="codebox logbox"></pre>
           </div>
         </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- GOOGLE DRIVE OAUTH MODAL -->
+  <div id="gdrive-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gdrive-modal-title">
+    <div class="modal-card stack">
+      <div class="row-between">
+        <h3 id="gdrive-modal-title" data-i18n="gdrive.modalTitle">Kết nối Google Drive (OAuth)</h3>
+        <button id="btn-gdrive-close" type="button" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <p id="gdrive-modal-desc" class="muted" data-i18n="gdrive.modalDesc">Đăng nhập tài khoản Google của bạn bằng trình duyệt. Tài khoản mới sẽ tự động gắn My Drive thành ổ đĩa trên máy.</p>
+      <p id="gdrive-testing-warn" class="muted" data-i18n="gdrive.testingWarn">Lưu ý: Nếu dùng Google OAuth Client cá nhân ở chế độ Testing, token có thể hết hạn sau 7 ngày và cần đăng nhập lại.</p>
+      <details id="gdrive-byo-details" open>
+        <summary data-i18n="gdrive.byoSummary">Thông tin OAuth Client riêng (Desktop App)</summary>
+        <div class="stack" style="margin-top:8px">
+          <label><span data-i18n="gdrive.clientIdLabel">Google OAuth Client ID</span>
+            <input id="gdrive-client-id" type="text" autocomplete="off" data-i18n-ph="gdrive.clientIdPh" placeholder="xxxx.apps.googleusercontent.com" />
+          </label>
+          <label><span data-i18n="gdrive.clientSecretLabel">Google OAuth Client Secret</span>
+            <input id="gdrive-client-secret" type="password" autocomplete="off" data-i18n-ph="gdrive.clientSecretPh" placeholder="GOCSPX-..." />
+          </label>
+        </div>
+      </details>
+      <label class="check-line"><input id="gdrive-force-consent" type="checkbox" /> <span data-i18n="gdrive.forceConsent">Yêu cầu Google cấp lại quyền (bật khi cần làm mới refresh token)</span></label>
+      <div class="row-end row-gap">
+        <button id="btn-gdrive-cancel" type="button" class="btn" data-i18n="letterModal.cancel">Hủy</button>
+        <button id="btn-gdrive-confirm" type="button" class="btn primary" data-i18n="gdrive.connectBtn">Mở trình duyệt đăng nhập Google</button>
       </div>
     </div>
   </div>

@@ -50,6 +50,18 @@ type RcloneMegaRemote struct {
 	ClearSession bool   `json:"-"`
 }
 
+// RcloneGoogleDriveRemote holds backend parameters for one [section] of type=drive in an isolated Google rclone.conf.
+type RcloneGoogleDriveRemote struct {
+	Name         string `json:"name"`
+	TokenJSON    string `json:"-"`
+	Scope        string `json:"scope,omitempty"`
+	TeamDrive    string `json:"teamDrive,omitempty"`
+	RootFolderID string `json:"rootFolderId,omitempty"`
+	ClientID     string `json:"clientId,omitempty"`
+	ClientSecret string `json:"-"`
+	UseTrash     bool   `json:"useTrash"`
+}
+
 // NormalizeRemoteSection trims trailing ':' from an rclone remote reference (e.g. "onedrive:" -> "onedrive").
 func NormalizeRemoteSection(remote string) string {
 	trimmed := strings.TrimSpace(remote)
@@ -524,4 +536,139 @@ func (s *RcloneConfStore) ClearMegaTwoFA(name string) error {
 	}
 	gc.DeleteKey(target, "2fa")
 	return saveGoconfigAtomic(path, gc)
+}
+
+func readGoogleDriveRemoteFromSection(gc *goconfig.ConfigFile, section string) RcloneGoogleDriveRemote {
+	get := func(key string) string {
+		v, _ := gc.GetValue(section, key)
+		return strings.TrimSpace(v)
+	}
+	useTrash := true
+	if raw := get("use_trash"); raw != "" {
+		useTrash = strings.EqualFold(raw, "true")
+	}
+	return RcloneGoogleDriveRemote{
+		Name:         section,
+		TokenJSON:    get("token"),
+		Scope:        get("scope"),
+		TeamDrive:    get("team_drive"),
+		RootFolderID: get("root_folder_id"),
+		ClientID:     get("client_id"),
+		ClientSecret: get("client_secret"),
+		UseTrash:     useTrash,
+	}
+}
+
+func applyGoogleDriveRemoteToConfig(gc *goconfig.ConfigFile, r RcloneGoogleDriveRemote) error {
+	name := NormalizeRemoteSection(r.Name)
+	if name == "" {
+		return errors.New("google drive remote name is empty")
+	}
+	setOrDel := func(k, v string) {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			gc.DeleteKey(name, k)
+		} else {
+			gc.SetValue(name, k, trimmed)
+		}
+	}
+	gc.SetValue(name, "type", "drive")
+	scope := strings.TrimSpace(r.Scope)
+	if scope == "" {
+		scope = "drive"
+	}
+	gc.SetValue(name, "scope", scope)
+	gc.SetValue(name, "use_trash", fmt.Sprintf("%t", r.UseTrash))
+	setOrDel("token", r.TokenJSON)
+	setOrDel("client_id", r.ClientID)
+	setOrDel("client_secret", r.ClientSecret)
+	setOrDel("team_drive", r.TeamDrive)
+	setOrDel("root_folder_id", r.RootFolderID)
+	return nil
+}
+
+// ListGoogleDriveRemotes returns all [section] entries with type=drive from the store.
+func (s *RcloneConfStore) ListGoogleDriveRemotes() ([]RcloneGoogleDriveRemote, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, gc, exists, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	if !exists || gc == nil {
+		return nil, nil
+	}
+	var out []RcloneGoogleDriveRemote
+	for _, sec := range gc.GetSectionList() {
+		if sec == goconfig.DEFAULT_SECTION {
+			continue
+		}
+		typ, err := gc.GetValue(sec, "type")
+		if err != nil || !strings.EqualFold(strings.TrimSpace(typ), "drive") {
+			continue
+		}
+		out = append(out, readGoogleDriveRemoteFromSection(gc, sec))
+	}
+	return out, nil
+}
+
+// GetGoogleDriveRemote fetches a single [section] with type=drive from the store.
+func (s *RcloneConfStore) GetGoogleDriveRemote(name string) (*RcloneGoogleDriveRemote, error) {
+	target := NormalizeRemoteSection(name)
+	if target == "" {
+		return nil, errors.New("remote name is empty")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, gc, exists, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	if !exists || gc == nil {
+		return nil, os.ErrNotExist
+	}
+	typ, err := gc.GetValue(target, "type")
+	if err != nil || !strings.EqualFold(strings.TrimSpace(typ), "drive") {
+		return nil, os.ErrNotExist
+	}
+	cp := readGoogleDriveRemoteFromSection(gc, target)
+	return &cp, nil
+}
+
+// UpsertGoogleDriveRemote creates or updates a type=drive section atomically without clobbering other sections.
+func (s *RcloneConfStore) UpsertGoogleDriveRemote(r RcloneGoogleDriveRemote) error {
+	name := NormalizeRemoteSection(r.Name)
+	if name == "" {
+		return errors.New("google drive remote name is empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	path, gc, exists, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	if !exists || gc == nil {
+		gc, _ = goconfig.LoadFromReader(strings.NewReader(""))
+	}
+	r.Name = name
+	if err := applyGoogleDriveRemoteToConfig(gc, r); err != nil {
+		return err
+	}
+	return saveGoconfigAtomic(path, gc)
+}
+
+// WriteIsolatedGoogleDriveConfig writes a single-remote type=drive config file atomically for one mount process.
+func WriteIsolatedGoogleDriveConfig(dstPath string, r RcloneGoogleDriveRemote) error {
+	gc, err := goconfig.LoadFromReader(strings.NewReader(""))
+	if err != nil {
+		return err
+	}
+	if err := applyGoogleDriveRemoteToConfig(gc, r); err != nil {
+		return err
+	}
+	return saveGoconfigAtomic(dstPath, gc)
 }

@@ -579,6 +579,8 @@ textarea { resize: vertical; font-family: inherit; min-height: 92px; }
   vertical-align: middle;
 }
 .provider-badge.mega { background: var(--red-bg); color: var(--red); border-color: rgba(217, 48, 37, 0.25); }
+.provider-badge.gdrive { background: var(--green-bg); color: var(--green); border-color: rgba(19, 115, 51, 0.25); }
+.provider-badge.readonly { background: var(--yellow-bg); color: var(--yellow); border-color: rgba(176, 96, 0, 0.25); }
 .btn {
   border: 1px solid var(--border);
   background: var(--surface);

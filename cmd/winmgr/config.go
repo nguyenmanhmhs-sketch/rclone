@@ -59,8 +59,13 @@ type MountConfig struct {
 	Remote             string `json:"remote"`
 	DriveLetter        string `json:"drive_letter"`
 	AccountEmail       string `json:"account_email,omitempty"`
+	AccountID          string `json:"account_id,omitempty"`
+	DriveID            string `json:"drive_id,omitempty"`
+	RootFolderID       string `json:"root_folder_id,omitempty"`
 	WebURL             string `json:"web_url,omitempty"`
 	Provider           string `json:"provider,omitempty"`
+	ConfigPath         string `json:"config_path,omitempty"`
+	ReadOnly           bool   `json:"read_only,omitempty"`
 	Enabled            bool   `json:"enabled"`
 	Hidden             bool   `json:"hidden,omitempty"`
 	RCAddr             string `json:"rc_addr"`
@@ -331,6 +336,10 @@ func isOneDriveProvider(provider string) bool {
 	return p == "" || p == "onedrive"
 }
 
+func isGoogleDriveProvider(provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(provider), "gdrive")
+}
+
 // BuildMountArgs constructs safe rclone mount CLI flags from validated MountConfig and ManagerConfig.
 func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, supportedFlags map[string]bool) ([]string, error) {
 	if m.HardDelete {
@@ -340,13 +349,18 @@ func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, s
 		return nil, errors.New("manager.rc_htpasswd_path is required so RC never runs unauthenticated")
 	}
 
+	effectiveConfPath := strings.TrimSpace(m.ConfigPath)
+	if effectiveConfPath == "" {
+		effectiveConfPath = rcloneConfigPath
+	}
+
 	args := []string{
 		"mount", m.Remote, m.DriveLetter,
 		"--rc", "--rc-addr", m.RCAddr,
 		"--rc-htpasswd", mgr.RCHtpasswdPath,
 	}
-	if rcloneConfigPath != "" {
-		args = append(args, "--config", rcloneConfigPath)
+	if effectiveConfPath != "" {
+		args = append(args, "--config", effectiveConfPath)
 	}
 
 	cacheMode := m.CacheMode
@@ -376,6 +390,23 @@ func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, s
 	addOpt("--vfs-write-back", m.WriteBack)
 	if m.WriteBackMaxTries > 0 && supports("--vfs-write-back-max-tries") {
 		addInt("--vfs-write-back-max-tries", m.WriteBackMaxTries)
+	}
+	if isGoogleDriveProvider(m.Provider) {
+		if !m.ReadOnly && supportedFlags != nil {
+			for _, reqFlag := range []string{"--vfs-recycle-bin", "--vfs-conflict-strategy", "--drive-use-trash"} {
+				if !supportedFlags[reqFlag] {
+					return nil, fmt.Errorf("rclone binary thiếu cờ bảo vệ bắt buộc %s cho Google Drive chế độ ghi", reqFlag)
+				}
+			}
+		}
+		if !m.HardDelete {
+			args = append(args, "--drive-use-trash=true")
+		}
+		if m.ReadOnly {
+			args = append(args, "--read-only")
+		}
+	} else if m.ReadOnly {
+		args = append(args, "--read-only")
 	}
 	if m.RecycleBin && supports("--vfs-recycle-bin") {
 		args = append(args, "--vfs-recycle-bin")

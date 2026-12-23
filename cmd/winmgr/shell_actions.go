@@ -164,9 +164,13 @@ func executeShareLink(ctx context.Context, req shareRequest) shareResult {
 		res.Scope = "organization"
 	}
 
-	_, _, remoteTarget, err := resolveMountForLocalPath(req.ConfigPath, req.TargetPath)
+	matched, _, remoteTarget, err := resolveMountForLocalPath(req.ConfigPath, req.TargetPath)
 	if err != nil {
 		res.Err = err
+		return res
+	}
+	if matched != nil && isGoogleDriveProvider(matched.Provider) {
+		res.Err = fmt.Errorf("Chức năng tạo link công khai tạm thời bị tắt với Google Drive để tránh tự động cấp quyền xem cho bất kỳ ai có liên kết. Hãy mở tệp trên drive.google.com để chia sẻ an toàn.")
 		return res
 	}
 	res.RemoteTarget = remoteTarget

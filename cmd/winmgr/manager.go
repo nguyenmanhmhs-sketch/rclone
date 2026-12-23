@@ -114,6 +114,8 @@ type Manager struct {
 	store          *RcloneConfStore
 	graph          *GraphClient
 	accounts       *AccountRegistry
+	gdriveClient   *GoogleDriveClient
+	gdrive         *GoogleDriveRegistry
 	seq            uint64
 	subs           map[chan uint64]struct{}
 	dedup          map[string]time.Time
@@ -145,8 +147,11 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 	store := NewRcloneConfStore(rcloneConfPath, rclonePath)
 	graph := NewGraphClient()
 	accounts := NewAccountRegistry(graph, store)
+	gdriveClient := NewGoogleDriveClient()
+	gdrive := newGoogleDriveRegistry(configPath, gdriveClient)
 	authMgr := NewPKCEAuthManager(rclonePath, store.ResolvePath())
 	authMgr.graph = graph
+	authMgr.gdrive = gdriveClient
 
 	var m *Manager
 	m = &Manager{
@@ -161,6 +166,8 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 		store:          store,
 		graph:          graph,
 		accounts:       accounts,
+		gdriveClient:   gdriveClient,
+		gdrive:         gdrive,
 		subs:           make(map[chan uint64]struct{}),
 		dedup:          make(map[string]time.Time),
 		freeDrivesFn:   ListFreeDriveLetters,
@@ -179,6 +186,7 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 	}
 	authMgr.onChangeFn = m.BumpSeq
 	authMgr.onCompleteFn = m.handleOAuthCompleted
+	authMgr.onGoogleCompleteFn = m.CompleteGoogleDriveOAuth
 	m.megaProbeFn = m.probeMegaAbout
 	m.drainRCFn = m.drainStaleRCListener
 	if err := m.ensureRCCredentialsLocked(); err != nil {
@@ -287,6 +295,7 @@ func (m *Manager) ProbeSupportedFlags(ctx context.Context) map[string]bool {
 		"--vfs-recycle-bin":          false,
 		"--vfs-conflict-strategy":    false,
 		"--log-file-utf8-bom":        false,
+		"--drive-use-trash":          false,
 	}
 	var combined strings.Builder
 	cmdMount := exec.CommandContext(ctx, m.rclonePath, "mount", "--help")
@@ -376,6 +385,43 @@ func (m *Manager) StartMount(ctx context.Context, id string) error {
 		m.notifyLocked()
 		m.mu.Unlock()
 		return err
+	}
+	if isGoogleDriveProvider(rt.Config.Provider) && m.gdrive != nil && strings.TrimSpace(rt.Config.ConfigPath) != "" {
+		if _, statErr := os.Stat(rt.Config.ConfigPath); statErr != nil {
+			m.gdrive.mu.Lock()
+			rec := m.gdrive.records[rt.Config.AccountID]
+			m.gdrive.mu.Unlock()
+			if rec == nil {
+				err := fmt.Errorf("không tìm thấy thông tin tài khoản Google Drive cho ổ %s", rt.Config.DriveLetter)
+				rt.State = StateFailed
+				rt.Reason = err.Error()
+				m.notifyLocked()
+				m.mu.Unlock()
+				return err
+			}
+			masterRem, gErr := m.gdrive.store.GetGoogleDriveRemote(rec.RemoteName)
+			if gErr != nil {
+				err := fmt.Errorf("không đọc được cấu hình Google Drive: %w", gErr)
+				rt.State = StateFailed
+				rt.Reason = err.Error()
+				m.notifyLocked()
+				m.mu.Unlock()
+				return err
+			}
+			perMountRem := *masterRem
+			perMountRem.Name = rec.RemoteName
+			perMountRem.TeamDrive = rt.Config.DriveID
+			perMountRem.RootFolderID = rt.Config.RootFolderID
+			perMountRem.UseTrash = true
+			if wErr := WriteIsolatedGoogleDriveConfig(rt.Config.ConfigPath, perMountRem); wErr != nil {
+				err := fmt.Errorf("không tạo lại được cấu hình Google Drive riêng: %w", wErr)
+				rt.State = StateFailed
+				rt.Reason = err.Error()
+				m.notifyLocked()
+				m.mu.Unlock()
+				return err
+			}
+		}
 	}
 	args, err := BuildMountArgs(rt.Config, m.cfg.Manager, m.rcloneConfPath, m.supportedFlags)
 	if err != nil {
@@ -2006,7 +2052,9 @@ func (m *Manager) RemoveMount(ctx context.Context, mountID string, force, delete
 		if baseDir == "" {
 			baseDir = defaultQuarantineBaseDir(m.configPath)
 		}
-		_, _, _ = QuarantineDirtyCache(cacheDir, mountLabel, baseDir)
+		if _, _, qErr := QuarantineDirtyCache(cacheDir, mountLabel, baseDir); qErr != nil {
+			return fmt.Errorf("không thể sao lưu bộ nhớ đệm chưa đồng bộ trước khi xoá ổ %s: %w", mountLabel, qErr)
+		}
 		_ = os.RemoveAll(cacheDir)
 	}
 

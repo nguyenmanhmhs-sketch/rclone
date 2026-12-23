@@ -18,6 +18,9 @@ const state = {
   siteDriveErrors: {},
   megaFoldersByRemote: {},
   loadingMegaFolders: {},
+  gdriveDiscoveryByAccount: {},
+  loadingGDrive: {},
+  gdriveReauthAccountId: "",
   lastHomeKey: "",
   lastFeedKey: "",
   lastCloudKey: "",
@@ -676,12 +679,27 @@ function renderOAuthBanner() {
 
   const acts = document.createElement("div");
   acts.className = "row-gap";
-  const a = document.createElement("a");
-  a.href = oauth.authorizeUrl;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
-  a.className = "btn small primary";
-  a.textContent = t("oauth.openBrowserNow");
+  let openCtrl;
+  if ((oauth.provider || "").toLowerCase() === "gdrive") {
+    openCtrl = document.createElement("button");
+    openCtrl.type = "button";
+    openCtrl.className = "btn small primary";
+    openCtrl.textContent = t("oauth.openBrowserNow");
+    openCtrl.onclick = async () => {
+      try {
+        await apiFetch("/api/oauth/login/reopen", { method: "POST", body: "{}" });
+      } catch (e) {
+        toast(e.message);
+      }
+    };
+  } else {
+    openCtrl = document.createElement("a");
+    openCtrl.href = oauth.authorizeUrl;
+    openCtrl.target = "_blank";
+    openCtrl.rel = "noopener noreferrer";
+    openCtrl.className = "btn small primary";
+    openCtrl.textContent = t("oauth.openBrowserNow");
+  }
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
   cancelBtn.className = "btn small";
@@ -690,7 +708,7 @@ function renderOAuthBanner() {
     await apiFetch("/api/oauth/login/cancel", { method: "POST", body: "{}" });
     await refreshState();
   };
-  acts.append(a, cancelBtn);
+  acts.append(openCtrl, cancelBtn);
   box.append(txt, acts);
 }
 
@@ -721,6 +739,17 @@ function renderHome() {
   const accounts = (state.latest && state.latest.accounts) || [];
   const allMounts = mounts || [];
   const authMount = allMounts.find((m) => m.state === "NEEDS_AUTH");
+  const hasActiveMount = allMounts.some((m) => m.state !== "STOPPED");
+  const btnStopAll = el("btn-stop-all");
+  if (btnStopAll) {
+    btnStopAll.dataset.mode = hasActiveMount ? "stop" : "start";
+    btnStopAll.textContent = hasActiveMount ? t("nav.stopAll") : t("nav.startAll");
+    btnStopAll.disabled = allMounts.length === 0;
+  }
+  const btnBannerStopAll = el("btn-banner-stop-all");
+  if (btnBannerStopAll) {
+    btnBannerStopAll.classList.toggle("hidden", !hasActiveMount);
+  }
 
   const heroActions = el("hero-actions");
   if (heroActions) {
@@ -813,6 +842,17 @@ function renderHome() {
         prov.className = "provider-badge mega";
         prov.textContent = t("cloud.megaBadge");
         strong.append(prov);
+      } else if (m.config.provider === "gdrive") {
+        const prov = document.createElement("span");
+        prov.className = "provider-badge gdrive";
+        prov.textContent = t("cloud.gdriveBadge");
+        strong.append(prov);
+      }
+      if (m.config.read_only) {
+        const ro = document.createElement("span");
+        ro.className = "provider-badge readonly";
+        ro.textContent = t("home.readOnlyBadge");
+        strong.append(ro);
       }
       const sub = document.createElement("small");
       const usedBytes = m.vfsStats && m.vfsStats.diskCache ? m.vfsStats.diskCache.bytesUsed : 0;
@@ -911,6 +951,7 @@ function renderHome() {
 
       acts.append(btnOpen, btnRename, btnLetter, btnToggle, btnRemove);
       const isMegaMount = (m.config.provider || "").toLowerCase() === "mega";
+      const isGDriveMount = (m.config.provider || "").toLowerCase() === "gdrive";
       if (isMegaMount && (!m.config.remote || String(m.config.remote).trim().endsWith(":"))) {
         const btnSub = document.createElement("button");
         btnSub.type = "button";
@@ -925,6 +966,14 @@ function renderHome() {
         };
         acts.prepend(btnSub);
       }
+      if (isGDriveMount && !m.config.root_folder_id) {
+        const btnSub = document.createElement("button");
+        btnSub.type = "button";
+        btnSub.className = "btn small";
+        btnSub.textContent = t("btn.megaSub");
+        btnSub.onclick = () => openGDriveFolderPicker(m.config.account_id, m.config.drive_id || "", "");
+        acts.prepend(btnSub);
+      }
       if (m.state === "NEEDS_AUTH" || (isMegaMount && m.state === "FAILED")) {
         const btnReauth = document.createElement("button");
         btnReauth.type = "button";
@@ -933,6 +982,8 @@ function renderHome() {
         btnReauth.onclick = () => {
           if (isMegaMount) {
             openMegaModal(m);
+          } else if (isGDriveMount) {
+            openGDriveModal(m.config.account_id || "", true);
           } else {
             startBrowserOAuth("", m.config.remote);
           }
@@ -1226,11 +1277,12 @@ function renderHomeFeed(mounts, q) {
 
 function renderCloudExplorer(force = false) {
   const accounts = (state.latest && state.latest.accounts) || [];
+  const gdriveAccounts = (state.latest && state.latest.gdriveAccounts) || [];
   const mounts = (state.latest && state.latest.mounts) || [];
   const megaMounts = mounts.filter((m) => (m.config.provider || "").toLowerCase() === "mega");
   const q = (state.searchQuery || "").trim().toLowerCase();
   const activeAccId = state.selectedAccountId || (accounts[0] && accounts[0].id) || "";
-  const activeTarget = state.selectedPopoverTarget || (activeAccId ? "ms:" + activeAccId : (megaMounts[0] ? "mega:" + megaMounts[0].config.id : ""));
+  const activeTarget = state.selectedPopoverTarget || (activeAccId ? "ms:" + activeAccId : (gdriveAccounts[0] ? "gd:" + gdriveAccounts[0].id : (megaMounts[0] ? "mega:" + megaMounts[0].config.id : "")));
   const disc = activeAccId ? state.discoveryByAccount[activeAccId] : null;
 
   const cloudKey = JSON.stringify({
@@ -1239,6 +1291,8 @@ function renderCloudExplorer(force = false) {
     activeTarget,
     q,
     acc: accounts.map((a) => [a.id, a.displayName, a.email, a.status, a.mountIds]),
+    gdAcc: gdriveAccounts.map((a) => [a.id, a.displayName, a.email, a.status, a.mountIds, a.mountWarning]),
+    gdDiscKeys: Object.keys(state.gdriveDiscoveryByAccount).sort().map((k) => [k, ((state.gdriveDiscoveryByAccount[k] || {}).sharedDrives || []).length]),
     mounts: mounts.map((m) => [m.config.id, m.config.drive_letter, m.config.label, m.config.provider || "", m.state, m.quota ? m.quota.used : -1]),
     discLoaded: Boolean(disc),
     myCount: disc && disc.myDrives ? disc.myDrives.length : 0,
@@ -1263,6 +1317,12 @@ function renderCloudExplorer(force = false) {
     opt.textContent = `${acc.displayName || acc.email}${acc.email ? ` (${acc.email})` : ""}`;
     sel.append(opt);
   }
+  for (const ga of gdriveAccounts) {
+    const opt = document.createElement("option");
+    opt.value = "gd:" + ga.id;
+    opt.textContent = `[Google Drive] ${ga.displayName || ga.email}${ga.email ? ` (${ga.email})` : ""}`;
+    sel.append(opt);
+  }
   for (const m of megaMounts) {
     const opt = document.createElement("option");
     opt.value = "mega:" + m.config.id;
@@ -1271,13 +1331,15 @@ function renderCloudExplorer(force = false) {
   }
   if (activeTarget) sel.value = activeTarget;
 
-  const hasAny = accounts.length > 0 || megaMounts.length > 0;
+  const hasAny = accounts.length > 0 || gdriveAccounts.length > 0 || megaMounts.length > 0;
   const isMegaSelected = activeTarget.startsWith("mega:") && megaMounts.length > 0;
+  const isGDriveSelected = activeTarget.startsWith("gd:") && gdriveAccounts.length > 0;
   el("cloud-account-select").classList.toggle("hidden", !hasAny);
   el("cloud-empty-state").classList.toggle("hidden", hasAny);
-  el("cloud-explorer").classList.toggle("hidden", !hasAny || isMegaSelected || accounts.length === 0);
+  el("cloud-explorer").classList.toggle("hidden", !hasAny || isMegaSelected || isGDriveSelected || accounts.length === 0);
+  renderGDriveCloudSection(gdriveAccounts, q, isGDriveSelected ? activeTarget.slice(3) : "", isGDriveSelected);
   renderMegaCloudSection(mounts, q, isMegaSelected ? activeTarget.slice(5) : "", isMegaSelected);
-  if (isMegaSelected || accounts.length === 0) return;
+  if (isMegaSelected || isGDriveSelected || accounts.length === 0) return;
 
   const acc = accounts.find((a) => "ms:" + a.id === sel.value) || accounts[0];
   if (!acc) return;
@@ -2883,6 +2945,353 @@ async function submitMegaModal() {
 
 el("btn-cloud-add-mega").onclick = openMegaModal;
 el("btn-empty-mega").onclick = openMegaModal;
+if (el("btn-popover-add-gdrive")) {
+  el("btn-popover-add-gdrive").onclick = () => {
+    el("account-popover").classList.add("hidden");
+    openGDriveModal("", false);
+  };
+}
+if (el("btn-cloud-add-gdrive")) el("btn-cloud-add-gdrive").onclick = () => openGDriveModal("", false);
+if (el("btn-cloud-gdrive-another")) el("btn-cloud-gdrive-another").onclick = () => openGDriveModal("", false);
+if (el("btn-empty-gdrive")) el("btn-empty-gdrive").onclick = () => openGDriveModal("", false);
+if (el("btn-gdrive-close")) el("btn-gdrive-close").onclick = closeGDriveModal;
+if (el("btn-gdrive-cancel")) el("btn-gdrive-cancel").onclick = closeGDriveModal;
+if (el("btn-gdrive-confirm")) el("btn-gdrive-confirm").onclick = submitGDriveModal;
+
+function openGDriveModal(accountId = "", forceConsent = false) {
+  state.gdriveReauthAccountId = accountId || "";
+  const hasDefault = Boolean(state.latest && state.latest.gdriveHasDefaultClient);
+  const titleEl = el("gdrive-modal-title");
+  const descEl = el("gdrive-modal-desc");
+  if (titleEl) titleEl.textContent = accountId ? t("gdrive.modalReauthTitle") : t("gdrive.modalTitle");
+  if (descEl) descEl.textContent = accountId ? t("gdrive.modalReauthDesc") : t("gdrive.modalDesc");
+  const details = el("gdrive-byo-details");
+  if (details) details.open = !hasDefault;
+  const fc = el("gdrive-force-consent");
+  if (fc) fc.checked = Boolean(forceConsent);
+  const cid = el("gdrive-client-id");
+  const csec = el("gdrive-client-secret");
+  if (cid) cid.value = "";
+  if (csec) csec.value = "";
+  el("gdrive-modal").classList.remove("hidden");
+}
+
+function closeGDriveModal() {
+  state.gdriveReauthAccountId = "";
+  const csec = el("gdrive-client-secret");
+  if (csec) csec.value = "";
+  el("gdrive-modal").classList.add("hidden");
+}
+
+async function submitGDriveModal() {
+  const hasDefault = Boolean(state.latest && state.latest.gdriveHasDefaultClient);
+  const clientId = (el("gdrive-client-id").value || "").trim();
+  const clientSecret = (el("gdrive-client-secret").value || "").trim();
+  const forceConsent = Boolean(el("gdrive-force-consent").checked);
+  if (!hasDefault && (!clientId || !clientSecret)) {
+    toast(t("gdrive.missingCreds"));
+    return;
+  }
+  const btn = el("btn-gdrive-confirm");
+  btn.disabled = true;
+  try {
+    const resp = await apiFetch("/api/oauth/login/start", {
+      method: "POST",
+      body: JSON.stringify({
+        provider: "gdrive",
+        accountId: state.gdriveReauthAccountId || "",
+        clientId,
+        clientSecret,
+        forceConsent,
+      }),
+    });
+    const ch = await resp.json();
+    el("gdrive-client-secret").value = "";
+    closeGDriveModal();
+    if (ch && ch.browserOpened) {
+      toast(t("oauth.openedToast"));
+    }
+    await refreshState();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadGDriveDiscovery(accountId) {
+  state.loadingGDrive[accountId] = true;
+  try {
+    const resp = await apiFetch(`/api/gdrive/discover?accountId=${encodeURIComponent(accountId)}`);
+    state.gdriveDiscoveryByAccount[accountId] = await resp.json();
+    renderCloudExplorer(true);
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    state.loadingGDrive[accountId] = false;
+  }
+}
+
+async function attachGDriveTarget(accountId, driveId = "", rootFolderId = "", label = "") {
+  try {
+    const resp = await apiFetch("/api/gdrive/attach", {
+      method: "POST",
+      body: JSON.stringify({ accountId, driveId, rootFolderId, label }),
+    });
+    const data = await resp.json();
+    const dl = (data.mount && data.mount.config && data.mount.config.drive_letter) || "";
+    toast(t("gdrive.attachedToast", { letter: dl }));
+    await loadGDriveDiscovery(accountId);
+    await refreshState();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function disconnectGDriveAccount(acc) {
+  if (!window.confirm(t("gdrive.disconnectConfirm", { email: acc.email || acc.displayName || acc.id }))) {
+    return;
+  }
+  try {
+    await apiFetch("/api/gdrive/disconnect", {
+      method: "POST",
+      body: JSON.stringify({ accountId: acc.id, force: false }),
+    });
+    delete state.gdriveDiscoveryByAccount[acc.id];
+    toast(t("gdrive.disconnectedToast", { email: acc.email || acc.displayName || acc.id }));
+    await refreshState();
+    renderCloudExplorer(true);
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function openGDriveFolderPicker(accountId, driveId = "", parentId = "", trail = []) {
+  const modal = el("folder-modal");
+  const list = el("folder-list");
+  const crumb = el("folder-breadcrumb");
+  el("folder-modal-title").textContent = t("gdrive.subPickerTitle");
+  modal.classList.remove("hidden");
+  crumb.replaceChildren();
+  const rootBtn = document.createElement("button");
+  rootBtn.type = "button";
+  rootBtn.className = "btn small";
+  rootBtn.textContent = driveId ? t("gdrive.sharedDrivesTitle") : t("gdrive.myDriveTitle");
+  rootBtn.onclick = () => openGDriveFolderPicker(accountId, driveId, "", []);
+  crumb.append(rootBtn);
+  trail.forEach((step, idx) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn small";
+    b.textContent = step.name;
+    b.onclick = () => openGDriveFolderPicker(accountId, driveId, step.id, trail.slice(0, idx + 1));
+    crumb.append(b);
+  });
+
+  const mountCurBtn = el("btn-folder-mount-cur");
+  mountCurBtn.onclick = async () => {
+    modal.classList.add("hidden");
+    await attachGDriveTarget(accountId, driveId, parentId, trail.length ? `Google Drive — ${trail[trail.length - 1].name}` : "");
+  };
+
+  list.replaceChildren();
+  const loading = document.createElement("p");
+  loading.className = "muted";
+  loading.textContent = t("gdrive.loading");
+  list.append(loading);
+
+  const renderPage = async (pageToken = "", append = false) => {
+    const qs = new URLSearchParams({ accountId });
+    if (driveId) qs.set("driveId", driveId);
+    if (parentId) qs.set("parentId", parentId);
+    if (pageToken) qs.set("pageToken", pageToken);
+    const resp = await apiFetch(`/api/gdrive/folders?${qs.toString()}`);
+    const page = await resp.json();
+    if (!append) list.replaceChildren();
+    const items = page.items || [];
+    if (!append && items.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = t("gdrive.folderEmpty");
+      list.append(p);
+      return;
+    }
+    for (const f of items) {
+      const row = document.createElement("div");
+      row.className = "site-card row-between wrap";
+      const name = document.createElement("strong");
+      name.textContent = f.name;
+      const acts = document.createElement("div");
+      acts.className = "row-gap";
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn small";
+      openBtn.textContent = t("cloud.pickFolder");
+      openBtn.onclick = () => openGDriveFolderPicker(accountId, driveId, f.id, [...trail, { id: f.id, name: f.name }]);
+      const mountBtn = document.createElement("button");
+      mountBtn.type = "button";
+      mountBtn.className = "btn small primary";
+      mountBtn.textContent = f.mountedDrive ? t("gdrive.mountedAt", { letter: f.mountedDrive }) : t("gdrive.attachBtn");
+      mountBtn.disabled = Boolean(f.mountedDrive);
+      mountBtn.onclick = async () => {
+        modal.classList.add("hidden");
+        await attachGDriveTarget(accountId, driveId, f.id, `Google Drive — ${f.name}`);
+      };
+      acts.append(openBtn, mountBtn);
+      row.append(name, acts);
+      list.append(row);
+    }
+    if (page.nextPageToken) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "btn small";
+      moreBtn.textContent = t("gdrive.loadMore");
+      moreBtn.onclick = () => {
+        moreBtn.remove();
+        renderPage(page.nextPageToken, true).catch((e) => toast(e.message));
+      };
+      list.append(moreBtn);
+    }
+  };
+  renderPage().catch((e) => {
+    list.replaceChildren();
+    toast(e.message);
+  });
+}
+
+function renderGDriveCloudSection(gdriveAccounts, q, selectedId = "", forceShow = false) {
+  const card = el("cloud-gdrive-card");
+  const list = el("cloud-gdrive-list");
+  if (!card || !list) return;
+  if (gdriveAccounts.length === 0) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  list.replaceChildren();
+  const visible = selectedId && forceShow ? gdriveAccounts.filter((a) => a.id === selectedId) : gdriveAccounts;
+  for (const acc of visible) {
+    if (q && !`${acc.displayName || ""} ${acc.email || ""}`.toLowerCase().includes(q)) {
+      continue;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "site-card stack";
+    const head = document.createElement("div");
+    head.className = "row-between wrap";
+    const meta = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = acc.displayName || acc.email || acc.id;
+    const badge = document.createElement("span");
+    badge.className = "provider-badge gdrive";
+    badge.textContent = t("cloud.gdriveBadge");
+    strong.append(badge);
+    const sub = document.createElement("small");
+    sub.className = "muted";
+    sub.style.display = "block";
+    sub.textContent = acc.email || "";
+    meta.append(strong, sub);
+
+    const acts = document.createElement("div");
+    acts.className = "row-gap wrap";
+    const btnReload = document.createElement("button");
+    btnReload.type = "button";
+    btnReload.className = "btn small";
+    btnReload.textContent = t("gdrive.reloadBtn");
+    btnReload.onclick = () => loadGDriveDiscovery(acc.id);
+    const btnReauth = document.createElement("button");
+    btnReauth.type = "button";
+    btnReauth.className = acc.status === "needs_auth" ? "btn small primary" : "btn small";
+    btnReauth.textContent = t("gdrive.reauthBtn");
+    btnReauth.onclick = () => openGDriveModal(acc.id, true);
+    const btnDisc = document.createElement("button");
+    btnDisc.type = "button";
+    btnDisc.className = "btn small danger";
+    btnDisc.textContent = t("gdrive.disconnectBtn");
+    btnDisc.onclick = () => disconnectGDriveAccount(acc);
+    acts.append(btnReload, btnReauth, btnDisc);
+    head.append(meta, acts);
+    wrap.append(head);
+
+    if (acc.mountWarning) {
+      const warn = document.createElement("p");
+      warn.className = "muted";
+      warn.textContent = acc.mountWarning;
+      wrap.append(warn);
+    }
+
+    const disc = state.gdriveDiscoveryByAccount[acc.id];
+    if (!disc) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = t("gdrive.loading");
+      wrap.append(p);
+      if (!state.loadingGDrive[acc.id]) {
+        loadGDriveDiscovery(acc.id);
+      }
+    } else {
+      const myRow = document.createElement("div");
+      myRow.className = "row-between wrap";
+      const myLbl = document.createElement("span");
+      myLbl.textContent = t("gdrive.myDriveTitle") + (acc.quota && acc.quota.total > 0 ? ` — ${formatBytes(acc.quota.used)} / ${formatBytes(acc.quota.total)}` : "");
+      const myActs = document.createElement("div");
+      myActs.className = "row-gap";
+      const btnMySub = document.createElement("button");
+      btnMySub.type = "button";
+      btnMySub.className = "btn small";
+      btnMySub.textContent = t("cloud.pickFolder");
+      btnMySub.onclick = () => openGDriveFolderPicker(acc.id, "", "");
+      const btnMyMount = document.createElement("button");
+      btnMyMount.type = "button";
+      btnMyMount.className = "btn small primary";
+      btnMyMount.textContent = disc.myDriveMounted ? t("gdrive.mountedAt", { letter: disc.myDriveMounted }) : t("gdrive.attachBtn");
+      btnMyMount.disabled = Boolean(disc.myDriveMounted);
+      btnMyMount.onclick = () => attachGDriveTarget(acc.id, "", "", "");
+      myActs.append(btnMySub, btnMyMount);
+      myRow.append(myLbl, myActs);
+      wrap.append(myRow);
+
+      const sdTitle = document.createElement("small");
+      sdTitle.className = "muted";
+      sdTitle.textContent = t("gdrive.sharedDrivesTitle");
+      wrap.append(sdTitle);
+      if (disc.sharedDrivesError) {
+        const errP = document.createElement("p");
+        errP.className = "muted";
+        errP.textContent = disc.sharedDrivesError;
+        wrap.append(errP);
+      } else if (!disc.sharedDrives || disc.sharedDrives.length === 0) {
+        const emptyP = document.createElement("p");
+        emptyP.className = "muted";
+        emptyP.textContent = t("gdrive.noSharedDrives");
+        wrap.append(emptyP);
+      } else {
+        for (const sd of disc.sharedDrives) {
+          const sdRow = document.createElement("div");
+          sdRow.className = "row-between wrap";
+          const sdName = document.createElement("span");
+          sdName.textContent = sd.name;
+          const sdActs = document.createElement("div");
+          sdActs.className = "row-gap";
+          const bSub = document.createElement("button");
+          bSub.type = "button";
+          bSub.className = "btn small";
+          bSub.textContent = t("cloud.pickFolder");
+          bSub.onclick = () => openGDriveFolderPicker(acc.id, sd.id, "");
+          const bMount = document.createElement("button");
+          bMount.type = "button";
+          bMount.className = "btn small";
+          bMount.textContent = sd.mountedDrive ? t("gdrive.mountedAt", { letter: sd.mountedDrive }) : t("gdrive.attachBtn");
+          bMount.disabled = Boolean(sd.mountedDrive);
+          bMount.onclick = () => attachGDriveTarget(acc.id, sd.id, "", `Google Drive — ${sd.name}`);
+          sdActs.append(bSub, bMount);
+          sdRow.append(sdName, sdActs);
+          wrap.append(sdRow);
+        }
+      }
+    }
+    list.append(wrap);
+  }
+}
 el("btn-cloud-mega-another").onclick = openMegaModal;
 el("btn-mega-close").onclick = closeMegaModal;
 el("btn-mega-cancel").onclick = closeMegaModal;
@@ -3002,6 +3411,54 @@ el("btn-pair-claim").onclick = async () => {
     if (!r.ok) el("pair-status").textContent = r.text;
   } catch (e) { el("pair-status").textContent = e.message; }
 };
+
+async function disconnectAllMounts() {
+  const btn = el("btn-stop-all");
+  const bBtn = el("btn-banner-stop-all");
+  if (btn) btn.disabled = true;
+  if (bBtn) bBtn.disabled = true;
+  toast(t("msg.stoppingAll"));
+  try {
+    await apiFetch("/api/mounts/stop-all", { method: "POST", body: JSON.stringify({ force: false }) });
+    toast(t("msg.stoppedAll"));
+  } catch (e) {
+    toast(t("msg.stopAllBusy", { err: e.message }));
+  } finally {
+    if (btn) btn.disabled = false;
+    if (bBtn) bBtn.disabled = false;
+    await refreshState().catch(() => {});
+  }
+}
+
+async function reconnectAllMounts() {
+  const btn = el("btn-stop-all");
+  if (btn) btn.disabled = true;
+  toast(t("msg.startingAll"));
+  try {
+    const resp = await apiFetch("/api/mounts/start-all", { method: "POST", body: "{}" });
+    const data = await resp.json();
+    toast(t("msg.startedAll", { count: data.started || 0 }));
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+    await refreshState().catch(() => {});
+  }
+}
+
+if (el("btn-stop-all")) {
+  el("btn-stop-all").onclick = () => {
+    const mode = el("btn-stop-all").dataset.mode || "stop";
+    if (mode === "start") {
+      reconnectAllMounts();
+    } else {
+      disconnectAllMounts();
+    }
+  };
+}
+if (el("btn-banner-stop-all")) {
+  el("btn-banner-stop-all").onclick = disconnectAllMounts;
+}
 
 el("btn-quit").onclick = async () => {
   try {

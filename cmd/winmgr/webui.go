@@ -4,9 +4,12 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -89,11 +92,18 @@ func (wui *WebUI) Handler() http.Handler {
 	mux.Handle("/api/auth/pkce/start", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handlePKCEStart)))
 	mux.Handle("/api/oauth/login/start", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleOAuthLoginStart)))
 	mux.Handle("/api/oauth/login/status", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleOAuthLoginStatus)))
+	mux.Handle("/api/oauth/login/reopen", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleOAuthLoginReopen)))
 	mux.Handle("/api/oauth/login/cancel", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleOAuthLoginCancel)))
+	mux.Handle("/api/gdrive/discover", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleGDriveDiscover)))
+	mux.Handle("/api/gdrive/folders", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleGDriveFolders)))
+	mux.Handle("/api/gdrive/attach", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleGDriveAttach)))
+	mux.Handle("/api/gdrive/disconnect", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleGDriveDisconnect)))
 	mux.Handle("/api/accounts", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleAccountsList)))
 	mux.Handle("/api/accounts/", wui.handleAccountDispatch())
 	mux.Handle("/api/drives/available", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleAvailableDrives)))
 	mux.Handle("/api/mounts/attach", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountAttach)))
+	mux.Handle("/api/mounts/stop-all", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountsStopAll)))
+	mux.Handle("/api/mounts/start-all", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMountsStartAll)))
 	mux.Handle("/api/mega/connect", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMegaConnect)))
 	mux.Handle("/api/mega/reconnect", wui.sec.RequireWriteAuth(http.HandlerFunc(wui.handleMegaReconnect)))
 	mux.Handle("/api/mega/folders", wui.sec.RequireReadAuth(http.HandlerFunc(wui.handleMegaFolders)))
@@ -231,7 +241,7 @@ func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
 	_, runtimes, summary := wui.mgr.Snapshot()
 	var pkce *PKCEChallenge
 	if wui.mgr.auth != nil {
-		pkce = wui.mgr.auth.Status()
+		pkce = wui.mgr.auth.StatusForSession(wui.sessionToken(r))
 	}
 	wui.mgr.mu.RLock()
 	flags := wui.mgr.supportedFlags
@@ -249,16 +259,18 @@ func (wui *WebUI) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bootId":          wui.bootID,
-		"os":              runtime.GOOS,
-		"summary":         summary,
-		"mounts":          runtimes,
-		"accounts":        accounts,
-		"availableDrives": freeDrives,
-		"pkce":            pkce,
-		"oauth":           pkce,
-		"supportedFlags":  flags,
-		"update":          updSnap,
+		"bootId":                 wui.bootID,
+		"os":                     runtime.GOOS,
+		"summary":                summary,
+		"mounts":                 runtimes,
+		"accounts":               accounts,
+		"gdriveAccounts":         wui.mgr.GoogleDriveAccounts(),
+		"gdriveHasDefaultClient": HasDefaultGoogleDriveClient(),
+		"availableDrives":        freeDrives,
+		"pkce":                   pkce,
+		"oauth":                  pkce,
+		"supportedFlags":         flags,
+		"update":                 updSnap,
 	})
 }
 
@@ -447,7 +459,9 @@ func (wui *WebUI) handleMountAction(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
-				if target == "" {
+				if isGoogleDriveProvider(rt.Config.Provider) {
+					target = sanitizeGoogleDriveWebURL(target)
+				} else if target == "" {
 					if strings.EqualFold(rt.Config.Provider, "mega") {
 						target = "https://mega.nz/fm"
 					} else {
@@ -756,6 +770,64 @@ func (wui *WebUI) handleTrashOpen(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (wui *WebUI) handleMountsStopAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	errs := wui.mgr.ShutdownAll(ctx, req.Force)
+	if len(errs) > 0 {
+		msgMap := make(map[string]string, len(errs))
+		for id, err := range errs {
+			msgMap[id] = err.Error()
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":     false,
+			"errors": msgMap,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (wui *WebUI) handleMountsStartAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	_, runtimes, _ := wui.mgr.Snapshot()
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	msgMap := make(map[string]string)
+	started := 0
+	for _, rt := range runtimes {
+		if !rt.Config.Enabled || rt.State == StateHealthy || rt.State == StateStarting || rt.State == StateDegraded {
+			continue
+		}
+		if err := wui.mgr.StartMount(ctx, rt.Config.ID); err != nil {
+			msgMap[rt.Config.ID] = err.Error()
+		} else {
+			started++
+		}
+	}
+	if len(msgMap) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":      false,
+			"started": started,
+			"errors":  msgMap,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": started})
+}
+
 func (wui *WebUI) handleAppQuit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -786,20 +858,66 @@ func (wui *WebUI) handleAppQuit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (wui *WebUI) sessionToken(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+func sanitizeGoogleDriveWebURL(raw string) string {
+	const fallback = "https://drive.google.com/drive/my-drive"
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return fallback
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "drive.google.com" && host != "docs.google.com" {
+		return fallback
+	}
+	return u.String()
+}
+
 func (wui *WebUI) handleOAuthLoginStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !wui.mgr.CheckAndRecordRequest(r.Header.Get("X-Idempotency-Key")) {
+	var req OAuthLoginRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "dữ liệu đăng nhập OAuth không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	sess := wui.sessionToken(r)
+	idempKey := strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	if strings.EqualFold(strings.TrimSpace(req.Provider), "gdrive") {
+		if idempKey == "" {
+			http.Error(w, "thiếu X-Idempotency-Key cho Google Drive OAuth", http.StatusBadRequest)
+			return
+		}
+		if !wui.mgr.CheckAndRecordRequest("oauth_login_start:" + sess + ":" + idempKey) {
+			http.Error(w, "duplicate request rejected", http.StatusConflict)
+			return
+		}
+	} else if !wui.mgr.CheckAndRecordRequest(idempKey) {
 		http.Error(w, "duplicate request rejected", http.StatusConflict)
 		return
 	}
-	var req OAuthLoginRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	ch, err := wui.mgr.auth.StartInteractiveLogin(req)
+	ch, err := wui.mgr.auth.StartInteractiveLoginForSession(req, sess)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, ErrOAuthFlowBusy):
+			status = http.StatusConflict
+		case errors.Is(err, ErrForbiddenOAuthSession):
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	writeJSON(w, http.StatusOK, ch)
@@ -810,7 +928,23 @@ func (wui *WebUI) handleOAuthLoginStatus(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"oauth": wui.mgr.auth.Status()})
+	writeJSON(w, http.StatusOK, map[string]any{"oauth": wui.mgr.auth.StatusForSession(wui.sessionToken(r))})
+}
+
+func (wui *WebUI) handleOAuthLoginReopen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := wui.mgr.auth.ReopenBrowser(wui.sessionToken(r)); err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, ErrForbiddenOAuthSession) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (wui *WebUI) handleOAuthLoginCancel(w http.ResponseWriter, r *http.Request) {
@@ -818,7 +952,107 @@ func (wui *WebUI) handleOAuthLoginCancel(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	wui.mgr.auth.Cancel()
+	if err := wui.mgr.auth.CancelForSession(wui.sessionToken(r)); err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, ErrForbiddenOAuthSession) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (wui *WebUI) handleGDriveDiscover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	accountID := strings.TrimSpace(r.URL.Query().Get("accountId"))
+	if accountID == "" {
+		http.Error(w, "thiếu accountId", http.StatusBadRequest)
+		return
+	}
+	res, err := wui.mgr.DiscoverGoogleDrive(r.Context(), accountID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wui *WebUI) handleGDriveFolders(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	accountID := strings.TrimSpace(q.Get("accountId"))
+	if accountID == "" {
+		http.Error(w, "thiếu accountId", http.StatusBadRequest)
+		return
+	}
+	page, err := wui.mgr.ListGoogleDriveFolders(r.Context(), accountID, q.Get("driveId"), q.Get("parentId"), q.Get("pageToken"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (wui *WebUI) handleGDriveAttach(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	idempKey := strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	if idempKey == "" {
+		http.Error(w, "thiếu X-Idempotency-Key", http.StatusBadRequest)
+		return
+	}
+	if !wui.mgr.CheckAndRecordRequest("gdrive_attach:" + wui.sessionToken(r) + ":" + idempKey) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+	var req AttachGoogleDriveRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "dữ liệu gắn ổ Google Drive không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	rt, err := wui.mgr.AttachGoogleDrive(r.Context(), req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mount": rt})
+}
+
+func (wui *WebUI) handleGDriveDisconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	idempKey := strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	if idempKey == "" {
+		http.Error(w, "thiếu X-Idempotency-Key", http.StatusBadRequest)
+		return
+	}
+	if !wui.mgr.CheckAndRecordRequest("gdrive_disconnect:" + wui.sessionToken(r) + ":" + idempKey) {
+		http.Error(w, "duplicate request rejected", http.StatusConflict)
+		return
+	}
+	var req struct {
+		AccountID string `json:"accountId"`
+		Force     bool   `json:"force"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || strings.TrimSpace(req.AccountID) == "" {
+		http.Error(w, "dữ liệu ngắt kết nối Google Drive không hợp lệ", http.StatusBadRequest)
+		return
+	}
+	if err := wui.mgr.DisconnectGoogleDrive(r.Context(), req.AccountID, req.Force); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
