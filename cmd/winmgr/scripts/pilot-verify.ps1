@@ -21,7 +21,7 @@ Get-Process -Name rclone, rclone-winmgr -ErrorAction SilentlyContinue |
 
 Write-Output "=== 2. Binary Flags Compatibility ==="
 $helpText = (& $RclonePath mount --help 2>&1 | Out-String) + "`n" + (& $RclonePath help flags 2>&1 | Out-String)
-foreach ($flag in @("--vfs-write-back-max-tries", "--vfs-recycle-bin", "--log-file-utf8-bom")) {
+foreach ($flag in @("--vfs-write-back-max-tries", "--vfs-recycle-bin", "--vfs-conflict-strategy", "--drive-use-trash", "--log-file-utf8-bom")) {
     $hasFlag = $helpText.Contains($flag)
     Write-Output ("Flag {0}: {1}" -f $flag, $hasFlag)
 }

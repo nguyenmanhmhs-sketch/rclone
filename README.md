@@ -103,6 +103,11 @@ Tải bản cài đặt mới nhất tại trang **[GitHub Releases](https://git
   - Tuy nhiên, ứng dụng **không hỗ trợ đồng sửa thời gian thực (co-authoring)** trong Word/Excel khi 2 người cùng mở đồng thời 1 file, và khi sửa 1 tệp lớn sẽ tải lại cả tệp (thay vì đồng bộ theo block nhỏ). Với các tệp Word/Excel cần nhiều người cùng sửa trực tiếp một lúc, nên mở trực tiếp trên trình duyệt hoặc dùng OneDrive Client cho riêng thư mục đó.
 - **Kết nối & bảo mật**: Ứng dụng kết nối trực tiếp tới Microsoft Graph / OneDrive bằng tài khoản của chính bạn; mọi cấu hình & token được lưu cục bộ trên máy cá nhân (`%LOCALAPPDATA%\rclone-winmgr` trên Windows hoặc `~/.config/rclone-cloud-drive` trên Linux).
 - **Quản lý dung lượng đệm cục bộ**: Tệp mở/chỉnh sửa gần đây được lưu đệm để mở nhanh hơn (mặc định tối đa `20 GB`, có thể điều chỉnh từ `5 GB` – `100 GB` trong **Cài đặt ⚙**).
+- **Google Drive (giai đoạn thử nghiệm)**:
+  - Người dùng cần nhập **OAuth Desktop Client ID & Client Secret** riêng từ Google Cloud Console (đã bật Google Drive API). Ứng dụng dùng trình duyệt hệ thống, PKCE S256 và cổng loopback cục bộ.
+  - Khi một ổ Google Drive đã gắn cho phép ghi, các đích bổ sung cùng Drive (thư mục con / chồng phạm vi) sẽ được chuyển sang **chỉ đọc** để tránh xung đột ghi.
+  - Để bảo toàn dữ liệu, thao tác **tạm dừng ổ** hoặc **ngắt tài khoản** sẽ bị từ chối khi còn tệp đang chờ tải, lỗi tải hoặc không xác minh được trạng thái live từ `--rc`. Đăng nhập lại tài khoản sẽ giữ nguyên hàng đợi thay vì dừng cưỡng bức ổ đang bận.
+  - Nút tạo liên kết chia sẻ nhanh kiểu OneDrive trong Explorer hiện **tạm tắt** với Google Drive để tránh cấp quyền xem công khai ngoài ý muốn; hãy chia sẻ trực tiếp trên `drive.google.com`.
 - **Tránh tắt nóng khi đang tải lên**: Nếu vừa lưu nhiều tệp lớn vào ổ đám mây, hãy nhìn trạng thái ở **Trang chủ / Hoạt động** hoặc chọn **Thoát ứng dụng** ở menu khay hệ thống để ứng dụng xả nốt hàng đợi tải lên trước khi tắt máy.
 
 ---

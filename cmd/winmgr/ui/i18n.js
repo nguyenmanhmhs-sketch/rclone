@@ -402,6 +402,9 @@ export const TRANSLATIONS = {
     "gdrive.subPickerTitle": "Chọn thư mục con Google Drive",
     "gdrive.folderEmpty": "Không có thư mục con nào.",
     "gdrive.loadMore": "Tải thêm",
+    "gdrive.loadMoreRetry": "Thử tải thêm lại",
+    "gdrive.emptyPageHasMore": "Trang này chưa có thư mục, vẫn còn trang tiếp theo.",
+    "gdrive.incompleteSearchWarn": "Danh sách thư mục chưa đầy đủ từ Google Drive. Hãy thử tải lại sau.",
 
     "feedback.modalTitle": "Góp ý & Báo lỗi",
     "feedback.recipientNote": "Phản hồi của bạn sẽ được soạn sẵn gửi tới nguyenmanh.mhs@gmail.com (hoặc mở GitHub Issue).",
@@ -833,6 +836,9 @@ export const TRANSLATIONS = {
     "gdrive.subPickerTitle": "Pick a Google Drive subfolder",
     "gdrive.folderEmpty": "No subfolders found.",
     "gdrive.loadMore": "Load more",
+    "gdrive.loadMoreRetry": "Retry loading more",
+    "gdrive.emptyPageHasMore": "This page returned no folders, but more pages are available.",
+    "gdrive.incompleteSearchWarn": "Google Drive returned an incomplete folder list. Please try refreshing later.",
 
     "feedback.modalTitle": "Send Feedback & Bug Report",
     "feedback.recipientNote": "Your report is pre-formatted for nguyenmanh.mhs@gmail.com (or open directly as a GitHub Issue).",

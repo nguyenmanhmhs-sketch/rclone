@@ -419,3 +419,100 @@ func TestGoogleDriveMultiAccountReauthAndTokenGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestGoogleDriveFolderPaginationAndVerifyRejections(t *testing.T) {
+	ctx := context.Background()
+	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok", TokenType: "Bearer"})
+
+	makeItems := func(start, count int) []GoogleDriveFolderItem {
+		items := make([]GoogleDriveFolderItem, 0, count)
+		for i := 0; i < count; i++ {
+			id := "fld_" + strings.Repeat("0", 3) + string(rune('a'+(start+i)%26)) + "_" + strings.ReplaceAll(time.Unix(int64(start+i), 0).UTC().Format("150405"), ":", "")
+			items = append(items, GoogleDriveFolderItem{ID: id, Name: "Folder"})
+		}
+		return items
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/files":
+			if r.URL.Query().Get("driveId") == "sd-empty-first" {
+				if r.URL.Query().Get("pageToken") == "" {
+					_, _ = w.Write([]byte(`{"nextPageToken":"p2","incompleteSearch":true,"files":[]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"files":[{"id":"after-empty","name":"Found Later","driveId":"sd-empty-first"}]}`))
+				return
+			}
+			pt := r.URL.Query().Get("pageToken")
+			switch pt {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]any{"nextPageToken": "p2", "files": makeItems(0, 100)})
+			case "p2":
+				_ = json.NewEncoder(w).Encode(map[string]any{"nextPageToken": "p3", "files": makeItems(100, 100)})
+			case "p3":
+				_ = json.NewEncoder(w).Encode(map[string]any{"files": makeItems(200, 5)})
+			}
+		case "/files/shortcut1":
+			_, _ = w.Write([]byte(`{"id":"shortcut1","name":"Shortcut","mimeType":"application/vnd.google-apps.shortcut","trashed":false}`))
+		case "/files/trashed1":
+			_, _ = w.Write([]byte(`{"id":"trashed1","name":"Trashed","mimeType":"application/vnd.google-apps.folder","trashed":true}`))
+		case "/files/wrongdrive1":
+			_, _ = w.Write([]byte(`{"id":"wrongdrive1","name":"Other","mimeType":"application/vnd.google-apps.folder","trashed":false,"driveId":"other-drive"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewGoogleDriveClient()
+	cli.apiBaseURL = srv.URL
+
+	// Collect 205 unique folders across 3 pages.
+	seen := make(map[string]bool)
+	token := ""
+	for {
+		page, err := cli.ListFolders(ctx, ts, "sd-main", "", token)
+		if err != nil {
+			t.Fatalf("ListFolders page %q: %v", token, err)
+		}
+		for _, it := range page.Items {
+			seen[it.ID] = true
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		token = page.NextPageToken
+	}
+	if len(seen) != 205 {
+		t.Fatalf("expected 205 unique folders across 3 pages, got %d", len(seen))
+	}
+
+	// Empty first page with nextPageToken and incompleteSearch must still advance to page 2.
+	p1, err := cli.ListFolders(ctx, ts, "sd-empty-first", "", "")
+	if err != nil {
+		t.Fatalf("ListFolders empty first page: %v", err)
+	}
+	if len(p1.Items) != 0 || p1.NextPageToken != "p2" || !p1.IncompleteSearch {
+		t.Fatalf("unexpected page 1: %+v", p1)
+	}
+	p2, err := cli.ListFolders(ctx, ts, "sd-empty-first", "", p1.NextPageToken)
+	if err != nil {
+		t.Fatalf("ListFolders page 2 after empty first: %v", err)
+	}
+	if len(p2.Items) != 1 || p2.Items[0].ID != "after-empty" {
+		t.Fatalf("unexpected page 2: %+v", p2)
+	}
+
+	// VerifyFolder rejects shortcuts, trashed folders, and wrong driveId.
+	if _, err := cli.VerifyFolder(ctx, ts, "shortcut1", ""); err == nil {
+		t.Fatal("expected shortcut rejection")
+	}
+	if _, err := cli.VerifyFolder(ctx, ts, "trashed1", ""); err == nil {
+		t.Fatal("expected trashed folder rejection")
+	}
+	if _, err := cli.VerifyFolder(ctx, ts, "wrongdrive1", "expected-drive"); err == nil {
+		t.Fatal("expected wrong-drive rejection")
+	}
+}

@@ -3074,6 +3074,11 @@ async function openGDriveFolderPicker(accountId, driveId = "", parentId = "", tr
   const modal = el("folder-modal");
   const list = el("folder-list");
   const crumb = el("folder-breadcrumb");
+  const mySeq = (state.gdriveFolderReqSeq = (state.gdriveFolderReqSeq || 0) + 1);
+  const isStale = () => mySeq !== state.gdriveFolderReqSeq || modal.classList.contains("hidden");
+  const seenIds = new Set();
+  let totalShown = 0;
+
   el("folder-modal-title").textContent = t("gdrive.subPickerTitle");
   modal.classList.remove("hidden");
   crumb.replaceChildren();
@@ -3094,6 +3099,7 @@ async function openGDriveFolderPicker(accountId, driveId = "", parentId = "", tr
 
   const mountCurBtn = el("btn-folder-mount-cur");
   mountCurBtn.onclick = async () => {
+    state.gdriveFolderReqSeq = (state.gdriveFolderReqSeq || 0) + 1;
     modal.classList.add("hidden");
     await attachGDriveTarget(accountId, driveId, parentId, trail.length ? `Google Drive — ${trail[trail.length - 1].name}` : "");
   };
@@ -3104,6 +3110,22 @@ async function openGDriveFolderPicker(accountId, driveId = "", parentId = "", tr
   loading.textContent = t("gdrive.loading");
   list.append(loading);
 
+  const appendMoreButton = (nextToken, retry = false) => {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn small";
+    moreBtn.textContent = retry ? t("gdrive.loadMoreRetry") : t("gdrive.loadMore");
+    moreBtn.onclick = () => {
+      moreBtn.remove();
+      renderPage(nextToken, true).catch((e) => {
+        if (isStale()) return;
+        toast(e.message);
+        appendMoreButton(nextToken, true);
+      });
+    };
+    list.append(moreBtn);
+  };
+
   const renderPage = async (pageToken = "", append = false) => {
     const qs = new URLSearchParams({ accountId });
     if (driveId) qs.set("driveId", driveId);
@@ -3111,16 +3133,21 @@ async function openGDriveFolderPicker(accountId, driveId = "", parentId = "", tr
     if (pageToken) qs.set("pageToken", pageToken);
     const resp = await apiFetch(`/api/gdrive/folders?${qs.toString()}`);
     const page = await resp.json();
+    if (isStale()) return;
     if (!append) list.replaceChildren();
+
     const items = page.items || [];
-    if (!append && items.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = t("gdrive.folderEmpty");
-      list.append(p);
-      return;
+    if (page.incompleteSearch) {
+      const warn = document.createElement("p");
+      warn.className = "muted";
+      warn.textContent = t("gdrive.incompleteSearchWarn");
+      list.append(warn);
     }
+
     for (const f of items) {
+      if (!f || !f.id || seenIds.has(f.id)) continue;
+      seenIds.add(f.id);
+      totalShown++;
       const row = document.createElement("div");
       row.className = "site-card row-between wrap";
       const name = document.createElement("strong");
@@ -3138,6 +3165,7 @@ async function openGDriveFolderPicker(accountId, driveId = "", parentId = "", tr
       mountBtn.textContent = f.mountedDrive ? t("gdrive.mountedAt", { letter: f.mountedDrive }) : t("gdrive.attachBtn");
       mountBtn.disabled = Boolean(f.mountedDrive);
       mountBtn.onclick = async () => {
+        state.gdriveFolderReqSeq = (state.gdriveFolderReqSeq || 0) + 1;
         modal.classList.add("hidden");
         await attachGDriveTarget(accountId, driveId, f.id, `Google Drive — ${f.name}`);
       };
@@ -3145,19 +3173,24 @@ async function openGDriveFolderPicker(accountId, driveId = "", parentId = "", tr
       row.append(name, acts);
       list.append(row);
     }
+
     if (page.nextPageToken) {
-      const moreBtn = document.createElement("button");
-      moreBtn.type = "button";
-      moreBtn.className = "btn small";
-      moreBtn.textContent = t("gdrive.loadMore");
-      moreBtn.onclick = () => {
-        moreBtn.remove();
-        renderPage(page.nextPageToken, true).catch((e) => toast(e.message));
-      };
-      list.append(moreBtn);
+      if (totalShown === 0) {
+        const p = document.createElement("p");
+        p.className = "muted";
+        p.textContent = t("gdrive.emptyPageHasMore");
+        list.append(p);
+      }
+      appendMoreButton(page.nextPageToken, false);
+    } else if (totalShown === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = t("gdrive.folderEmpty");
+      list.append(p);
     }
   };
   renderPage().catch((e) => {
+    if (isStale()) return;
     list.replaceChildren();
     toast(e.message);
   });
