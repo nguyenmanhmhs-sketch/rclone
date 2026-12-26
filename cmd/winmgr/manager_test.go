@@ -42,6 +42,8 @@ func (p *fakeMountProc) Kill() error {
 func newTestManagerFixture(t *testing.T) (*Manager, map[string]*fakeMountProc, map[string]*httptest.Server) {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	cfgPath := filepath.Join(dir, "mounts.json")
 	cfg := &Config{
 		Version: 1,
@@ -1049,4 +1051,45 @@ func TestIsAuthErrorTextStrictMatching(t *testing.T) {
 	assert.False(t, isAuthErrorText("president_report_4012.docx: conflict detected"))
 	assert.False(t, isAuthErrorText("file_401.docx: upload canceled"))
 	assert.False(t, isAuthErrorText("beside/doc.txt: network timeout"))
+}
+
+func TestStopMountRequiresLiveStats(t *testing.T) {
+ for _,reply:=range []string{"unavailable","{}",\`{"diskCache":{"uploadsPaused":1}}\`,\`{"diskCache":{"erroredFiles":1}}\`,\`{"busy":true,"diskCache":{}}\`} {
+ t.Run(reply,func(t *testing.T){
+ mgr,_,servers:=newTestManagerFixture(t)
+ var quits atomic.Int32
+ servers["x"].Config.Handler=http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+ if r.URL.Path=="/core/quit" {quits.Add(1)}
+ if reply=="unavailable"{w.WriteHeader(503);return}
+ _,_=w.Write([]byte(reply))
+ })
+ ctx,cancel:=context.WithTimeout(context.Background(),time.Second)
+ defer cancel()
+ require.NoError(t,mgr.StartMount(ctx,"x"))
+ require.Error(t,mgr.StopMount(ctx,"x",false))
+ assert.Zero(t,quits.Load())
+ _,list,_:=mgr.Snapshot()
+ assert.NotEqual(t,StateStopping,list[0].State)
+ })
+ }
+}
+
+func TestRemoveMountPreservesUnverifiedCache(t *testing.T){
+ for _,meta:=range []string{"broken","{}","null","missing","dirty without data"}{
+ t.Run(meta,func(t *testing.T){
+ mgr,_,_:=newTestManagerFixture(t)
+ dir:=t.TempDir()
+ mgr.quarantineBaseDir=t.TempDir()
+ mgr.mounts["x"].Config.CacheDir=dir
+ mgr.cfg.Mounts[0].CacheDir=dir
+ for _,sub:=range []string{"vfs","vfsMeta"}{require.NoError(t,os.MkdirAll(filepath.Join(dir,sub),0700))}
+ data:=filepath.Join(dir,"vfs","sample")
+ if meta!="dirty without data"{require.NoError(t,os.WriteFile(data,[]byte("draft"),0600))}else{meta=\`{"Dirty":true}\`}
+ if meta!="missing"{require.NoError(t,os.WriteFile(filepath.Join(dir,"vfsMeta","sample"),[]byte(meta),0600))}
+ require.Error(t,mgr.RemoveMount(context.Background(),"x",false,false,true))
+ cfg,_,_:=mgr.Snapshot()
+ require.Len(t,cfg.Mounts,2)
+ require.DirExists(t,dir)
+ })
+ }
 }
