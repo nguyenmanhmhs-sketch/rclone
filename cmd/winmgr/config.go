@@ -340,6 +340,16 @@ func isGoogleDriveProvider(provider string) bool {
 	return strings.EqualFold(strings.TrimSpace(provider), "gdrive")
 }
 
+func sanitizeMountDisplayName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	repl := strings.NewReplacer(":", " ", "/", "-", "\\", "-", "\r", " ", "\n", " ", "\x00", "")
+	s = repl.Replace(s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // BuildMountArgs constructs safe rclone mount CLI flags from validated MountConfig and ManagerConfig.
 func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, supportedFlags map[string]bool) ([]string, error) {
 	if m.HardDelete {
@@ -391,6 +401,14 @@ func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, s
 	if m.WriteBackMaxTries > 0 && supports("--vfs-write-back-max-tries") {
 		addInt("--vfs-write-back-max-tries", m.WriteBackMaxTries)
 	}
+	if displayName := sanitizeMountDisplayName(m.Label); displayName != "" {
+		if supports("--volname") {
+			args = append(args, "--volname", displayName)
+		}
+		if supports("--devname") {
+			args = append(args, "--devname", displayName)
+		}
+	}
 	if isGoogleDriveProvider(m.Provider) {
 		if !m.ReadOnly && supportedFlags != nil {
 			for _, reqFlag := range []string{"--vfs-recycle-bin", "--vfs-conflict-strategy", "--drive-use-trash"} {
@@ -401,6 +419,9 @@ func BuildMountArgs(m MountConfig, mgr ManagerConfig, rcloneConfigPath string, s
 		}
 		if !m.HardDelete {
 			args = append(args, "--drive-use-trash=true")
+		}
+		if supports("--drive-skip-dangling-shortcuts") {
+			args = append(args, "--drive-skip-dangling-shortcuts")
 		}
 		if m.ReadOnly {
 			args = append(args, "--read-only")

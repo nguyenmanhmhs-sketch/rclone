@@ -295,11 +295,14 @@ func (m *Manager) ensureRCCredentialsLocked() error {
 // ProbeSupportedFlags checks which patch flags the configured rclone binary understands.
 func (m *Manager) ProbeSupportedFlags(ctx context.Context) map[string]bool {
 	supported := map[string]bool{
-		"--vfs-write-back-max-tries": false,
-		"--vfs-recycle-bin":          false,
-		"--vfs-conflict-strategy":    false,
-		"--log-file-utf8-bom":        false,
-		"--drive-use-trash":          false,
+		"--vfs-write-back-max-tries":      false,
+		"--vfs-recycle-bin":               false,
+		"--vfs-conflict-strategy":         false,
+		"--log-file-utf8-bom":             false,
+		"--drive-use-trash":               false,
+		"--drive-skip-dangling-shortcuts": false,
+		"--volname":                       false,
+		"--devname":                       false,
 	}
 	var combined strings.Builder
 	cmdMount := exec.CommandContext(ctx, m.rclonePath, "mount", "--help")

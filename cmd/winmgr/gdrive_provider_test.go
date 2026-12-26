@@ -168,9 +168,12 @@ func TestGoogleDriveStoreAndIsolatedConfig(t *testing.T) {
 	}
 	mgrCfg := ManagerConfig{RCHtpasswdPath: filepath.Join(dir, "rc.htpasswd")}
 	args, err := BuildMountArgs(mc, mgrCfg, masterPath, map[string]bool{
-		"--vfs-recycle-bin":       true,
-		"--vfs-conflict-strategy": true,
-		"--drive-use-trash":       true,
+		"--vfs-recycle-bin":               true,
+		"--vfs-conflict-strategy":         true,
+		"--drive-use-trash":               true,
+		"--drive-skip-dangling-shortcuts": true,
+		"--volname":                       true,
+		"--devname":                       true,
 	})
 	if err != nil {
 		t.Fatalf("BuildMountArgs failed: %v", err)
@@ -184,6 +187,12 @@ func TestGoogleDriveStoreAndIsolatedConfig(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--drive-use-trash=true") {
 		t.Fatalf("expected --drive-use-trash=true in args: %s", joined)
+	}
+	if !strings.Contains(joined, "--drive-skip-dangling-shortcuts") {
+		t.Fatalf("expected --drive-skip-dangling-shortcuts in args: %s", joined)
+	}
+	if !strings.Contains(joined, "--devname "+mc.Label) || !strings.Contains(joined, "--volname "+mc.Label) {
+		t.Fatalf("expected --devname and --volname %q in args: %s", mc.Label, joined)
 	}
 
 	// Writable gdrive must fail closed if --drive-use-trash is unsupported.
