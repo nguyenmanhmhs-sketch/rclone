@@ -516,3 +516,21 @@ func TestGoogleDriveFolderPaginationAndVerifyRejections(t *testing.T) {
 		t.Fatal("expected wrong-drive rejection")
 	}
 }
+
+func TestGoogleDriveRateLimitFriendlyError(t *testing.T) {
+	body := []byte(`{"error":{"code":403,"message":"Quota exceeded for quota metric 'Queries'","errors":[{"reason":"rateLimitExceeded"}],"details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}`)
+	if !isGoogleRateLimitError(http.StatusForbidden, body) {
+		t.Fatal("expected 403 RATE_LIMIT_EXCEEDED to be detected as rate limit")
+	}
+	err := formatGoogleAPIError(http.StatusForbidden, body)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "quota_metric") || strings.Contains(msg, `"details"`) {
+		t.Fatalf("expected friendly error instead of raw JSON, got: %s", msg)
+	}
+	if !strings.Contains(msg, "OAuth Client riêng") {
+		t.Fatalf("expected actionable guidance in message, got: %s", msg)
+	}
+}

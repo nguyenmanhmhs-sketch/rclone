@@ -10,7 +10,81 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+var (
+	webkitProbeOnce sync.Once
+	webkitAvailable bool
+)
+
+const linuxWebKitWindowScript = `
+import os, sys, gi
+gi.require_version("Gtk", "3.0")
+try:
+    gi.require_version("WebKit2", "4.1")
+except ValueError:
+    gi.require_version("WebKit2", "4.0")
+from gi.repository import Gtk, WebKit2
+
+target_url = sys.argv[1]
+cookie_dir = sys.argv[2]
+icon_path = sys.argv[3]
+os.makedirs(cookie_dir, exist_ok=True)
+
+win = Gtk.Window(title="rClone Cloud Drive")
+win.set_default_size(1060, 680)
+win.set_position(Gtk.WindowPosition.CENTER)
+if icon_path and os.path.isfile(icon_path):
+    try:
+        win.set_icon_from_file(icon_path)
+    except Exception:
+        pass
+else:
+    win.set_icon_name("rclone-cloud-drive")
+
+data_mgr = WebKit2.WebsiteDataManager(
+    base_data_directory=os.path.join(cookie_dir, "data"),
+    base_cache_directory=os.path.join(cookie_dir, "cache"),
+)
+ctx = WebKit2.WebContext.new_with_website_data_manager(data_mgr)
+cm = ctx.get_cookie_manager()
+cm.set_persistent_storage(
+    os.path.join(cookie_dir, "cookies.sqlite"),
+    WebKit2.CookiePersistentStorage.SQLITE,
+)
+
+view = WebKit2.WebView.new_with_context(ctx)
+settings = view.get_settings()
+settings.set_enable_javascript(True)
+settings.set_enable_html5_local_storage(True)
+
+win.add(view)
+win.connect("destroy", Gtk.main_quit)
+view.load_uri(target_url)
+win.show_all()
+Gtk.main()
+`
+
+func hasLinuxWebKitGUI() bool {
+	webkitProbeOnce.Do(func() {
+		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+			return
+		}
+		py, err := exec.LookPath("python3")
+		if err != nil {
+			return
+		}
+		check := `import gi; gi.require_version("Gtk","3.0");
+try: gi.require_version("WebKit2","4.1")
+except ValueError: gi.require_version("WebKit2","4.0")
+from gi.repository import Gtk, WebKit2`
+		if exec.Command(py, "-c", check).Run() == nil {
+			webkitAvailable = true
+		}
+	})
+	return webkitAvailable
+}
 
 func findLinuxAppBrowser() string {
 	for _, candidate := range []string{
@@ -29,9 +103,20 @@ func findLinuxAppBrowser() string {
 	return ""
 }
 
-// LaunchDashboardWindow opens Chrome/Chromium/Edge in App Mode, falling back to xdg-open.
+// LaunchDashboardWindow opens a native WebKit2GTK window when available, falling back to browser App Mode or xdg-open.
 func LaunchDashboardWindow(listenAddr string) error {
 	targetURL := fmt.Sprintf("http://%s/", listenAddr)
+	if hasLinuxWebKitGUI() {
+		cookieDir := filepath.Join(defaultConfigDir(), "ui-webkit")
+		_ = os.MkdirAll(cookieDir, 0700)
+		iconPath := "/usr/share/pixmaps/rclone-cloud-drive.png"
+		cmd := exec.Command("python3", "-c", linuxWebKitWindowScript, targetURL, cookieDir, iconPath)
+		cmd.Env = os.Environ()
+		if err := cmd.Start(); err == nil {
+			go func() { _ = cmd.Wait() }()
+			return nil
+		}
+	}
 	if browser := findLinuxAppBrowser(); browser != "" {
 		profileDir := filepath.Join(defaultConfigDir(), "ui-profile")
 		_ = os.MkdirAll(profileDir, 0700)

@@ -209,21 +209,42 @@ func escapeDriveQueryLiteral(s string) string {
 }
 
 func isRetryableGoogleStatus(status int, body []byte) bool {
-	if status == http.StatusTooManyRequests || (status >= 500 && status <= 599) {
+	if status >= 500 && status <= 599 {
+		return true
+	}
+	return isGoogleRateLimitError(status, body)
+}
+
+func isGoogleRateLimitError(status int, body []byte) bool {
+	if status == http.StatusTooManyRequests {
 		return true
 	}
 	if status == http.StatusForbidden {
 		lower := strings.ToLower(string(body))
-		return strings.Contains(lower, "userratelimitexceeded") || strings.Contains(lower, "ratelimitexceeded")
+		return strings.Contains(lower, "userratelimitexceeded") ||
+			strings.Contains(lower, "ratelimitexceeded") ||
+			strings.Contains(lower, "rate_limit_exceeded") ||
+			strings.Contains(lower, "quota exceeded")
 	}
 	return false
 }
 
-func googleRetryDelay(attempt int, retryAfter string) time.Duration {
+func formatGoogleAPIError(status int, body []byte) error {
+	if isGoogleRateLimitError(status, body) {
+		return fmt.Errorf("Google Drive API đang bị giới hạn hạn mức (HTTP %d, quá nhiều yêu cầu trên phút từ client dùng chung). Vui lòng đợi khoảng 1 phút rồi thử lại, hoặc bấm \"Dùng OAuth Client riêng\" để dùng hạn mức riêng của bạn", status)
+	}
+	return fmt.Errorf("Google Drive API HTTP %d: %s", status, RedactSensitive(strings.TrimSpace(string(body))))
+}
+
+func googleRetryDelay(attempt int, retryAfter string, rateLimited bool) time.Duration {
 	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 && secs <= 15 {
 		return time.Duration(secs) * time.Second
 	}
-	base := 250 * time.Millisecond * time.Duration(1<<uint(attempt))
+	baseUnit := 250 * time.Millisecond
+	if rateLimited {
+		baseUnit = time.Second
+	}
+	base := baseUnit * time.Duration(1<<uint(attempt))
 	jitter := time.Duration(0)
 	if n, err := rand.Int(rand.Reader, big.NewInt(150)); err == nil {
 		jitter = time.Duration(n.Int64()) * time.Millisecond
@@ -262,7 +283,7 @@ func (c *GoogleDriveClient) doGETJSONWithRetry(ctx context.Context, ts oauth2.To
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(googleRetryDelay(attempt, "")):
+				case <-time.After(googleRetryDelay(attempt, "", false)):
 				}
 				continue
 			}
@@ -280,16 +301,16 @@ func (c *GoogleDriveClient) doGETJSONWithRetry(ctx context.Context, ts oauth2.To
 			return json.Unmarshal(body, out)
 		}
 		if isRetryableGoogleStatus(resp.StatusCode, body) && attempt < 3 {
-			delay := googleRetryDelay(attempt, resp.Header.Get("Retry-After"))
+			delay := googleRetryDelay(attempt, resp.Header.Get("Retry-After"), isGoogleRateLimitError(resp.StatusCode, body))
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(delay):
 			}
-			lastErr = fmt.Errorf("Google Drive API HTTP %d", resp.StatusCode)
+			lastErr = formatGoogleAPIError(resp.StatusCode, body)
 			continue
 		}
-		return fmt.Errorf("Google Drive API HTTP %d: %s", resp.StatusCode, RedactSensitive(strings.TrimSpace(string(body))))
+		return formatGoogleAPIError(resp.StatusCode, body)
 	}
 	if lastErr != nil {
 		return lastErr
@@ -725,9 +746,9 @@ func buildGoogleDriveMountConfig(baseDir, mountID, label, remoteRef, confPath, d
 	}
 }
 
-// HasDefaultGoogleDriveClient reports whether build-time Google OAuth credentials are embedded.
+// HasDefaultGoogleDriveClient reports whether built-in or build-time Google OAuth credentials are available.
 func HasDefaultGoogleDriveClient() bool {
-	return strings.TrimSpace(defaultGDriveClientID) != "" && strings.TrimSpace(defaultGDriveClientSecret) != ""
+	return strings.TrimSpace(defaultGDriveClientID) != "" && resolveDefaultGDriveClientSecret() != ""
 }
 
 // GoogleDriveAccounts returns redacted snapshots of all connected Google Drive accounts.

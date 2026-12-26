@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rclone/rclone/fs/config/obscure"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -30,15 +31,26 @@ var (
 	defaultScopes = []string{"Files.Read", "Files.ReadWrite", "Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "offline_access"}
 	minimalScopes = []string{"Files.Read", "Files.ReadWrite", "offline_access"}
 
-	// Optional distribution-time Google Desktop OAuth credentials injected via -ldflags; empty requires user BYO credentials.
-	defaultGDriveClientID     = ""
-	defaultGDriveClientSecret = ""
+	// Built-in rclone Google Drive Desktop OAuth client (matching backend/drive); overridable via -ldflags.
+	defaultGDriveClientID              = "202264815644.apps.googleusercontent.com"
+	defaultGDriveClientSecret          = ""
+	defaultGDriveEncryptedClientSecret = "eX8GpZTVx3vxMWVkuuBdDWmAUE6rGhTwVrvG9GhllYccSdj2-mvHVg"
 
 	// ErrOAuthFlowBusy indicates another OAuth browser flow is still waiting for completion.
 	ErrOAuthFlowBusy = errors.New("đang có phiên đăng nhập chờ xác nhận; vui lòng hoàn tất hoặc bấm Hủy trước")
 	// ErrForbiddenOAuthSession indicates a different Dashboard session attempted to inspect or cancel an OAuth flow.
 	ErrForbiddenOAuthSession = errors.New("chỉ phiên đã khởi tạo mới được thao tác phiên đăng nhập này")
 )
+
+func resolveDefaultGDriveClientSecret() string {
+	if s := strings.TrimSpace(defaultGDriveClientSecret); s != "" {
+		return s
+	}
+	if s, err := obscure.Reveal(defaultGDriveEncryptedClientSecret); err == nil && s != "" {
+		return s
+	}
+	return ""
+}
 
 // OAuthLoginRequest describes a browser OAuth sign-in request triggered from the UI.
 type OAuthLoginRequest struct {
@@ -275,7 +287,7 @@ func (am *PKCEAuthManager) StartInteractiveLoginForSession(req OAuthLoginRequest
 		clientSecret = strings.TrimSpace(req.ClientSecret)
 		if clientID == "" && clientSecret == "" {
 			clientID = strings.TrimSpace(defaultGDriveClientID)
-			clientSecret = strings.TrimSpace(defaultGDriveClientSecret)
+			clientSecret = resolveDefaultGDriveClientSecret()
 		}
 		if clientID == "" || clientSecret == "" {
 			return nil, errors.New("cần nhập đủ Google Client ID và Client Secret (Desktop app) trước khi mở trình duyệt")

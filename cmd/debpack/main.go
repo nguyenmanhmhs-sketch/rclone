@@ -80,7 +80,8 @@ Version=1.0
 Type=Application
 Name=rClone Cloud Drive
 GenericName=Cloud Drive
-Comment=Mount and sync OneDrive and SharePoint on Linux
+Comment=Mount and sync OneDrive, SharePoint, Google Drive, and MEGA on Linux
+Keywords=rclone;cloud;drive;onedrive;sharepoint;google;gdrive;mega;sync;mount;
 Exec=/usr/lib/rclone-cloud-drive/rclone-cloud-drive --open-ui
 Icon=rclone-cloud-drive
 Terminal=false
@@ -128,10 +129,11 @@ Priority: optional
 Architecture: amd64
 Maintainer: rClone Cloud Drive <noreply@github.com>
 Depends: fuse3 | fuse, xdg-utils
+Recommends: python3-gi, gir1.2-ayatanaappindicator3-0.1 | gir1.2-appindicator3-0.1, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0
 Installed-Size: %d
-Description: rClone Cloud Drive for OneDrive and SharePoint
- Mount and sync OneDrive Personal, OneDrive for Business, and SharePoint
- Online document libraries seamlessly on Linux Mint and Ubuntu.
+Description: rClone Cloud Drive for OneDrive, SharePoint, Google Drive and MEGA
+ Mount and sync OneDrive Personal, OneDrive for Business, SharePoint Online,
+ Google Drive, and MEGA seamlessly on Linux Mint and Ubuntu.
 `, cleanVersion, installedKB)
 
 	postinst := []byte(`#!/bin/sh

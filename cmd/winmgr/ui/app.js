@@ -660,12 +660,27 @@ function renderOAuthBanner() {
       box.replaceChildren();
       const msg = document.createElement("span");
       msg.textContent = t("oauth.errBanner", { err: oauth.error });
+      const isGDriveErr = (oauth.provider || "").toLowerCase() === "gdrive";
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "btn small primary";
       retryBtn.textContent = t("oauth.retry");
-      retryBtn.onclick = () => startBrowserOAuth();
+      retryBtn.onclick = () => {
+        if (isGDriveErr) {
+          openGDriveModal(oauth.accountId || "", false);
+        } else {
+          startBrowserOAuth();
+        }
+      };
       box.append(msg, retryBtn);
+      if (isGDriveErr) {
+        const customBtn = document.createElement("button");
+        customBtn.type = "button";
+        customBtn.className = "btn small";
+        customBtn.textContent = t("gdrive.useCustomClientBtn");
+        customBtn.onclick = () => openGDriveModal(oauth.accountId || "", false, true);
+        box.append(customBtn);
+      }
       return;
     }
     box.classList.add("hidden");
@@ -2962,15 +2977,39 @@ if (el("btn-gdrive-close")) el("btn-gdrive-close").onclick = closeGDriveModal;
 if (el("btn-gdrive-cancel")) el("btn-gdrive-cancel").onclick = closeGDriveModal;
 if (el("btn-gdrive-confirm")) el("btn-gdrive-confirm").onclick = submitGDriveModal;
 
-function openGDriveModal(accountId = "", forceConsent = false) {
-  state.gdriveReauthAccountId = accountId || "";
+async function startGoogleDriveOAuth(accountId = "", forceConsent = false) {
+  try {
+    const resp = await apiFetch("/api/oauth/login/start", {
+      method: "POST",
+      body: JSON.stringify({
+        provider: "gdrive",
+        accountId: accountId || "",
+        forceConsent: Boolean(forceConsent),
+      }),
+    });
+    const ch = await resp.json();
+    if (ch && ch.browserOpened) {
+      toast(t("oauth.openedToast"));
+    }
+    await refreshState();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+function openGDriveModal(accountId = "", forceConsent = false, showAdvanced = false) {
   const hasDefault = Boolean(state.latest && state.latest.gdriveHasDefaultClient);
+  if (hasDefault && !showAdvanced) {
+    startGoogleDriveOAuth(accountId, forceConsent);
+    return;
+  }
+  state.gdriveReauthAccountId = accountId || "";
   const titleEl = el("gdrive-modal-title");
   const descEl = el("gdrive-modal-desc");
   if (titleEl) titleEl.textContent = accountId ? t("gdrive.modalReauthTitle") : t("gdrive.modalTitle");
   if (descEl) descEl.textContent = accountId ? t("gdrive.modalReauthDesc") : t("gdrive.modalDesc");
   const details = el("gdrive-byo-details");
-  if (details) details.open = !hasDefault;
+  if (details) details.open = !hasDefault || Boolean(showAdvanced);
   const fc = el("gdrive-force-consent");
   if (fc) fc.checked = Boolean(forceConsent);
   const cid = el("gdrive-client-id");
