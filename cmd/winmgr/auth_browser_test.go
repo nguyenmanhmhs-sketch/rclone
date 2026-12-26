@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -139,4 +140,57 @@ func TestInteractiveOAuthOneDrivePersonalMSAFallback(t *testing.T) {
 	assert.Equal(t, "completed", st.Status)
 	assert.Equal(t, "manh.live@outlook.com", st.AccountEmail)
 	assert.Equal(t, "Manh Personal", st.AccountName)
+}
+
+func TestGoogleDriveOAuthCancelDeniedAndBrowserOpenFail(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	am := mgr.auth
+
+	var openedURL string
+	am.openURLFn = func(u string) error {
+		openedURL = u
+		return errors.New("browser unavailable")
+	}
+	am.googleEndpoint = &oauth2.Endpoint{
+		AuthURL:  "http://127.0.0.1:1/auth",
+		TokenURL: "http://127.0.0.1:1/token",
+	}
+
+	// Browser open failure leaves flow pending with BrowserOpened == false so user can cancel or reopen.
+	ch, err := am.StartInteractiveLoginForSession(OAuthLoginRequest{
+		Provider:     "gdrive",
+		ClientID:     "cid",
+		ClientSecret: "csec",
+	}, "sess-1")
+	require.NoError(t, err)
+	assert.False(t, ch.BrowserOpened)
+	assert.Equal(t, "pending", ch.Status)
+	assert.Empty(t, ch.AuthorizeURL)
+
+	// Cancel succeeds for owning session.
+	require.NoError(t, am.CancelForSession("sess-1"))
+	st := am.StatusForSession("sess-1")
+	require.NotNil(t, st)
+	assert.Equal(t, "cancelled", st.Status)
+
+	// Access denied callback transitions flow cleanly to error state.
+	am.openURLFn = func(u string) error {
+		openedURL = u
+		return nil
+	}
+	ch2, err := am.StartInteractiveLoginForSession(OAuthLoginRequest{
+		Provider:     "gdrive",
+		ClientID:     "cid",
+		ClientSecret: "csec",
+	}, "sess-2")
+	require.NoError(t, err)
+	parsed, err := url.Parse(openedURL)
+	require.NoError(t, err)
+	resp, err := http.Get(ch2.RedirectURI + "?error=access_denied&state=" + url.QueryEscape(parsed.Query().Get("state")))
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	st2 := am.StatusForSession("sess-2")
+	require.NotNil(t, st2)
+	assert.Equal(t, "error", st2.Status)
 }

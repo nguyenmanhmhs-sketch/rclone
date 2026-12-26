@@ -874,6 +874,7 @@ func (m *Manager) CompleteGoogleDriveOAuth(ctx context.Context, ch *PKCEChalleng
 		}
 	} else {
 		_, runtimes, _ := m.Snapshot()
+		var reloadErrs []string
 		for _, rt := range runtimes {
 			if !strings.EqualFold(rt.Config.Provider, "gdrive") || rt.Config.AccountID != accID {
 				continue
@@ -882,12 +883,25 @@ func (m *Manager) CompleteGoogleDriveOAuth(ctx context.Context, ch *PKCEChalleng
 			perMount.TeamDrive = rt.Config.DriveID
 			perMount.RootFolderID = rt.Config.RootFolderID
 			if rt.Config.ConfigPath != "" {
-				_ = WriteIsolatedGoogleDriveConfig(rt.Config.ConfigPath, perMount)
+				if wErr := WriteIsolatedGoogleDriveConfig(rt.Config.ConfigPath, perMount); wErr != nil {
+					reloadErrs = append(reloadErrs, fmt.Sprintf("%s (ghi cấu hình: %v)", rt.Config.DriveLetter, wErr))
+					continue
+				}
 			}
 			if rt.Config.Enabled || rt.State == StateNeedsAuth {
-				_ = m.StopMount(ctx, rt.Config.ID, true)
-				_ = m.StartMount(ctx, rt.Config.ID)
+				if sErr := m.StopMount(ctx, rt.Config.ID, false); sErr != nil {
+					reloadErrs = append(reloadErrs, fmt.Sprintf("%s (giữ nguyên hàng đợi do chưa thể dừng an toàn: %v)", rt.Config.DriveLetter, sErr))
+					continue
+				}
+				if stErr := m.StartMount(ctx, rt.Config.ID); stErr != nil {
+					reloadErrs = append(reloadErrs, fmt.Sprintf("%s (khởi động lại lỗi: %v)", rt.Config.DriveLetter, stErr))
+				}
 			}
+		}
+		if len(reloadErrs) > 0 {
+			m.BumpSeq()
+			return GoogleDriveAccountSnapshot{ID: accID, DisplayName: rec.DisplayName, Email: rec.Email, Quota: rec.Quota, WebURL: "https://drive.google.com/drive/my-drive"},
+				fmt.Errorf("đã lưu phiên đăng nhập mới nhưng chưa thể tải lại an toàn: %s", strings.Join(reloadErrs, "; "))
 		}
 	}
 
@@ -1108,20 +1122,38 @@ func (m *Manager) DisconnectGoogleDrive(ctx context.Context, accountID string, f
 			targets = append(targets, rt)
 		}
 	}
-	// Check every mount before stopping any mount; never bypass dirty-cache protection even with force=true.
+	// Pre-flight check every mount before stopping any mount; never bypass dirty-cache protection.
 	for _, rt := range targets {
-		if rt.State == StateHealthy || rt.State == StateDegraded || rt.State == StateStarting {
+		if rt.State == StateHealthy || rt.State == StateDegraded || rt.State == StateStarting || rt.State == StateStopping {
+			m.mu.RLock()
+			var rc *RCClient
+			if live := m.mounts[rt.Config.ID]; live != nil {
+				rc = live.rc
+			}
+			m.mu.RUnlock()
+			if rc == nil {
+				return fmt.Errorf("không thể ngắt tài khoản vì không kiểm tra được trạng thái ổ %s", rt.Config.DriveLetter)
+			}
+			if reason, busy := checkStatsBusy(ctx, rc); busy {
+				return fmt.Errorf("không thể ngắt tài khoản vì ổ %s đang bận hoặc chưa xác minh được (%s)", rt.Config.DriveLetter, reason)
+			}
+		}
+	}
+	for _, rt := range targets {
+		if rt.State == StateHealthy || rt.State == StateDegraded || rt.State == StateStarting || rt.State == StateStopping {
 			if err := m.StopMount(ctx, rt.Config.ID, false); err != nil {
 				return fmt.Errorf("không thể ngắt tài khoản vì ổ %s đang bận: %w", rt.Config.DriveLetter, err)
 			}
 		}
 	}
 	for _, rt := range targets {
-		if err := m.RemoveMount(ctx, rt.Config.ID, force, false, true); err != nil {
+		if err := m.RemoveMount(ctx, rt.Config.ID, false, false, true); err != nil {
 			return err
 		}
 		if rt.Config.ConfigPath != "" {
-			_ = os.Remove(rt.Config.ConfigPath)
+			if err := os.Remove(rt.Config.ConfigPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("không xóa được cấu hình riêng của ổ %s: %w", rt.Config.DriveLetter, err)
+			}
 		}
 	}
 	m.gdrive.mu.Lock()

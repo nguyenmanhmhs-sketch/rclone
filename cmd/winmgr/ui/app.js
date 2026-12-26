@@ -755,18 +755,11 @@ function renderHome() {
   if (heroActions) {
     heroActions.replaceChildren();
     if (authMount) {
-      const isMegaAuth = (authMount.config.provider || "").toLowerCase() === "mega";
       const hb = document.createElement("button");
       hb.type = "button";
       hb.className = "btn small primary";
-      hb.textContent = isMegaAuth ? t("btn.reauthMega") : t("btn.reauthDrive");
-      hb.onclick = () => {
-        if (isMegaAuth) {
-          openMegaModal(authMount);
-        } else {
-          startBrowserOAuth("", authMount.config.remote);
-        }
-      };
+      hb.textContent = reauthButtonLabel(authMount);
+      hb.onclick = () => reauthMount(authMount);
       heroActions.append(hb);
     }
   }
@@ -978,16 +971,8 @@ function renderHome() {
         const btnReauth = document.createElement("button");
         btnReauth.type = "button";
         btnReauth.className = "btn small primary";
-        btnReauth.textContent = isMegaMount ? t("btn.reauthMega") : t("btn.reauthDrive");
-        btnReauth.onclick = () => {
-          if (isMegaMount) {
-            openMegaModal(m);
-          } else if (isGDriveMount) {
-            openGDriveModal(m.config.account_id || "", true);
-          } else {
-            startBrowserOAuth("", m.config.remote);
-          }
-        };
+        btnReauth.textContent = reauthButtonLabel(m);
+        btnReauth.onclick = () => reauthMount(m);
         acts.prepend(btnReauth);
       }
 
@@ -1049,23 +1034,22 @@ function renderHome() {
   const nAct = el("notice-actions");
   nAct.replaceChildren();
   if (authMount) {
-    const isMegaAuth = (authMount.config.provider || "").toLowerCase() === "mega";
-    el("notice-title").textContent = t(isMegaAuth ? "home.noticeAuthMegaTitle" : "home.noticeAuthTitle");
-    el("notice-desc").textContent = t(isMegaAuth ? "home.noticeAuthMegaDesc" : "home.noticeAuthDesc", {
+    const authProvider = (authMount.config.provider || "").toLowerCase();
+    const isMegaAuth = authProvider === "mega";
+    const isGDriveAuth = authProvider === "gdrive";
+    const titleKey = isMegaAuth ? "home.noticeAuthMegaTitle" : (isGDriveAuth ? "home.noticeAuthGDriveTitle" : "home.noticeAuthTitle");
+    const descKey = isMegaAuth ? "home.noticeAuthMegaDesc" : (isGDriveAuth ? "home.noticeAuthGDriveDesc" : "home.noticeAuthDesc");
+    const btnKey = isMegaAuth ? "home.noticeAuthMegaBtn" : (isGDriveAuth ? "home.noticeAuthGDriveBtn" : "home.noticeAuthBtn");
+    el("notice-title").textContent = t(titleKey);
+    el("notice-desc").textContent = t(descKey, {
       letter: authMount.config.drive_letter,
       label: displayMountLabel(authMount),
     });
     const b = document.createElement("button");
     b.type = "button";
     b.className = "btn small primary";
-    b.textContent = t(isMegaAuth ? "home.noticeAuthMegaBtn" : "home.noticeAuthBtn");
-    b.onclick = () => {
-      if (isMegaAuth) {
-        openMegaModal(authMount);
-      } else {
-        startBrowserOAuth("", authMount.config.remote);
-      }
-    };
+    b.textContent = t(btnKey);
+    b.onclick = () => reauthMount(authMount);
     nAct.append(b);
   } else if (pausedCount > 0) {
     el("notice-title").textContent = t("home.noticePausedTitle", { count: pausedCount });
@@ -1205,8 +1189,9 @@ function renderHomeFeed(mounts, q) {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "btn small primary";
-          btn.textContent = t("home.noticeAuthBtn");
-          btn.onclick = () => startBrowserOAuth("", entry.m.config.remote);
+          const ep = (entry.m.config.provider || "").toLowerCase();
+          btn.textContent = t(ep === "mega" ? "home.noticeAuthMegaBtn" : (ep === "gdrive" ? "home.noticeAuthGDriveBtn" : "home.noticeAuthBtn"));
+          btn.onclick = () => reauthMount(entry.m);
           row.append(btn);
         }
       } else if (entry.kind === "queue") {
@@ -1968,6 +1953,25 @@ async function removeMountWithConfirm(m) {
       state.discoveryByAccount = {};
       await refreshState();
     }
+  }
+}
+
+function reauthButtonLabel(mount) {
+  const provider = ((mount && mount.config && mount.config.provider) || "").toLowerCase();
+  if (provider === "mega") return t("btn.reauthMega");
+  if (provider === "gdrive") return t("gdrive.reauthBtn");
+  return t("btn.reauthDrive");
+}
+
+function reauthMount(mount) {
+  if (!mount || !mount.config) return;
+  const provider = (mount.config.provider || "").toLowerCase();
+  if (provider === "mega") {
+    openMegaModal(mount);
+  } else if (provider === "gdrive") {
+    openGDriveModal(mount.config.account_id || "", true);
+  } else {
+    startBrowserOAuth("", mount.config.remote);
   }
 }
 

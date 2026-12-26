@@ -124,13 +124,15 @@ type Manager struct {
 	syncingAcc     atomic.Bool
 	lastHydrateNs  atomic.Int64
 
-	freeDrivesFn   func([]string) ([]string, error)
-	rcFactory      func(cfg MountConfig, mgr ManagerConfig) *RCClient
-	processStarter func(ctx context.Context, rclonePath string, args []string) (MountProcess, error)
-	megaProbeFn       func(ctx context.Context, remote string) (*AboutResponse, error)
-	drainRCFn         func(ctx context.Context, mc MountConfig, mgrCfg ManagerConfig)
-	quarantineBaseDir string
-	nowFn             func() time.Time
+	freeDrivesFn        func([]string) ([]string, error)
+	rcFactory           func(cfg MountConfig, mgr ManagerConfig) *RCClient
+	processStarter      func(ctx context.Context, rclonePath string, args []string) (MountProcess, error)
+	megaProbeFn         func(ctx context.Context, remote string) (*AboutResponse, error)
+	drainRCFn           func(ctx context.Context, mc MountConfig, mgrCfg ManagerConfig)
+	prepareMountPointFn func(mountTarget, label string) error
+	cleanupMountPointFn func(mountTarget string)
+	quarantineBaseDir   string
+	nowFn               func() time.Time
 }
 
 // NewManager initializes a Manager from a validated Config and file path.
@@ -189,6 +191,8 @@ func NewManager(configPath string, cfg *Config, rclonePath, rcloneConfPath strin
 	authMgr.onGoogleCompleteFn = m.CompleteGoogleDriveOAuth
 	m.megaProbeFn = m.probeMegaAbout
 	m.drainRCFn = m.drainStaleRCListener
+	m.prepareMountPointFn = prepareMountPoint
+	m.cleanupMountPointFn = cleanupMountPoint
 	if err := m.ensureRCCredentialsLocked(); err != nil {
 		return nil, err
 	}
@@ -431,12 +435,14 @@ func (m *Manager) StartMount(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return err
 	}
-	if prepErr := prepareMountPoint(rt.Config.DriveLetter, rt.Config.Label); prepErr != nil {
-		rt.State = StateFailed
-		rt.Reason = prepErr.Error()
-		m.notifyLocked()
-		m.mu.Unlock()
-		return prepErr
+	if m.prepareMountPointFn != nil {
+		if prepErr := m.prepareMountPointFn(rt.Config.DriveLetter, rt.Config.Label); prepErr != nil {
+			rt.State = StateFailed
+			rt.Reason = prepErr.Error()
+			m.notifyLocked()
+			m.mu.Unlock()
+			return prepErr
+		}
 	}
 
 	rt.State = StateStarting
@@ -522,9 +528,13 @@ func (m *Manager) StopMount(ctx context.Context, id string, force bool) error {
 		return fmt.Errorf("unknown mount %q", id)
 	}
 	mountTarget := rt.Config.DriveLetter
+	prevState := rt.State
+	prevReason := rt.Reason
 	if rt.State == StateStopped {
 		m.mu.Unlock()
-		cleanupMountPoint(mountTarget)
+		if m.cleanupMountPointFn != nil {
+			m.cleanupMountPointFn(mountTarget)
+		}
 		return nil
 	}
 	rt.State = StateStopping
@@ -535,25 +545,32 @@ func (m *Manager) StopMount(ctx context.Context, id string, force bool) error {
 	doneCh := rt.doneCh
 	m.mu.Unlock()
 
-	if !force && rc != nil {
-		stats, statsErr := rc.VFSStats(ctx)
-		if statsErr == nil && stats != nil {
-			inProgress, queued, paused := 0, 0, 0
-			if stats.DiskCache != nil {
-				inProgress = stats.DiskCache.UploadsInProgress
-				queued = stats.DiskCache.UploadsQueued
-				paused = stats.DiskCache.UploadsPaused
+	if !force {
+		if rc == nil {
+			m.mu.Lock()
+			if rt.State == StateStopping {
+				rt.State = prevState
+				rt.Reason = "stop deferred: RC client unavailable"
+				m.notifyLocked()
 			}
-			if inProgress > 0 || queued > 0 || paused > 0 {
-				m.mu.Lock()
-				if rt.State == StateStopping {
+			m.mu.Unlock()
+			return fmt.Errorf("mount %s cannot be verified before stopping: RC client unavailable", id)
+		}
+		if reason, busy := checkStatsBusy(ctx, rc); busy {
+			m.mu.Lock()
+			if rt.State == StateStopping {
+				rt.State = prevState
+				if prevState == StateHealthy {
 					rt.State = StateDegraded
-					rt.Reason = fmt.Sprintf("stop deferred: inUse=%d uploading=%d queued=%d paused=%d", stats.InUse, inProgress, queued, paused)
-					m.notifyLocked()
 				}
-				m.mu.Unlock()
-				return fmt.Errorf("mount %s still busy (inUse=%d uploading=%d queued=%d paused=%d)", id, stats.InUse, inProgress, queued, paused)
+				rt.Reason = "stop deferred: " + reason
+				if prevReason != "" && prevState != StateHealthy {
+					rt.Reason = "stop deferred: " + reason
+				}
+				m.notifyLocked()
 			}
+			m.mu.Unlock()
+			return fmt.Errorf("mount %s cannot be stopped safely (%s)", id, reason)
 		}
 	}
 
@@ -575,8 +592,29 @@ func (m *Manager) StopMount(ctx context.Context, id string, force bool) error {
 		m.notifyLocked()
 		m.mu.Unlock()
 	}
-	cleanupMountPoint(mountTarget)
+	if m.cleanupMountPointFn != nil {
+		m.cleanupMountPointFn(mountTarget)
+	}
 	return nil
+}
+
+func checkStatsBusy(ctx context.Context, rc *RCClient) (string, bool) {
+	if rc == nil {
+		return "RC client unavailable", true
+	}
+	stats, statsErr := rc.VFSStats(ctx)
+	if statsErr != nil {
+		return fmt.Sprintf("unable to verify live stats: %v", statsErr), true
+	}
+	if stats == nil || stats.DiskCache == nil {
+		return "incomplete live stats response", true
+	}
+	dc := stats.DiskCache
+	if stats.Busy || dc.UploadsInProgress > 0 || dc.UploadsQueued > 0 || dc.UploadsPaused > 0 || dc.ErroredFiles > 0 {
+		return fmt.Sprintf("busy=%v inUse=%d uploading=%d queued=%d paused=%d errored=%d",
+			stats.Busy, stats.InUse, dc.UploadsInProgress, dc.UploadsQueued, dc.UploadsPaused, dc.ErroredFiles), true
+	}
+	return "", false
 }
 
 // ToggleMount sets an explicit target state rather than blindly inverting on duplicate clicks.
@@ -2027,6 +2065,17 @@ func (m *Manager) RemoveMount(ctx context.Context, mountID string, force, delete
 		return err
 	}
 
+	// Quarantine dirty or unverifiable cache before mutating mounts.json or deleting remotes.
+	if clearCache && cacheDir != "" {
+		baseDir := m.quarantineBaseDir
+		if baseDir == "" {
+			baseDir = defaultQuarantineBaseDir(m.configPath)
+		}
+		if _, _, qErr := QuarantineDirtyCache(cacheDir, mountLabel, baseDir); qErr != nil {
+			return fmt.Errorf("không thể sao lưu bộ nhớ đệm chưa đồng bộ trước khi xoá ổ %s: %w", mountLabel, qErr)
+		}
+	}
+
 	cfg, _, _ := m.Snapshot()
 	remaining := make([]MountConfig, 0, len(cfg.Mounts))
 	remoteStillUsed := false
@@ -2045,17 +2094,14 @@ func (m *Manager) RemoveMount(ctx context.Context, mountID string, force, delete
 	}
 
 	if deleteRemote && !remoteStillUsed && remName != "" {
-		_ = m.store.DeleteRemote(remName)
+		if err := m.store.DeleteRemote(remName); err != nil {
+			return fmt.Errorf("không xóa được cấu hình remote %s: %w", remName, err)
+		}
 	}
 	if clearCache && cacheDir != "" {
-		baseDir := m.quarantineBaseDir
-		if baseDir == "" {
-			baseDir = defaultQuarantineBaseDir(m.configPath)
+		if err := os.RemoveAll(cacheDir); err != nil {
+			return fmt.Errorf("không xóa được bộ nhớ đệm %s: %w", cacheDir, err)
 		}
-		if _, _, qErr := QuarantineDirtyCache(cacheDir, mountLabel, baseDir); qErr != nil {
-			return fmt.Errorf("không thể sao lưu bộ nhớ đệm chưa đồng bộ trước khi xoá ổ %s: %w", mountLabel, qErr)
-		}
-		_ = os.RemoveAll(cacheDir)
 	}
 
 	_, runtimes, _ := m.Snapshot()
@@ -2092,10 +2138,38 @@ func defaultQuarantineBaseDir(configPath string) string {
 }
 
 // QuarantineDirtyCache rescues dirty unsynced VFS cache files before cacheDir is deleted.
+// Any unreadable, corrupt, incomplete, or mismatched cache metadata fails closed with an error.
 func QuarantineDirtyCache(cacheDir, mountLabel, destBaseDir string) (string, int, error) {
 	metaRoot := filepath.Join(cacheDir, "vfsMeta")
 	dataRoot := filepath.Join(cacheDir, "vfs")
-	if _, err := os.Stat(metaRoot); err != nil {
+	_, metaStatErr := os.Stat(metaRoot)
+	if metaStatErr != nil && !errors.Is(metaStatErr, os.ErrNotExist) {
+		return "", 0, fmt.Errorf("không đọc được thư mục metadata cache: %w", metaStatErr)
+	}
+	_, dataStatErr := os.Stat(dataRoot)
+	if dataStatErr != nil && !errors.Is(dataStatErr, os.ErrNotExist) {
+		return "", 0, fmt.Errorf("không đọc được thư mục dữ liệu cache: %w", dataStatErr)
+	}
+	if errors.Is(metaStatErr, os.ErrNotExist) {
+		if dataStatErr == nil {
+			hasData := false
+			err := filepath.WalkDir(dataRoot, func(p string, d os.DirEntry, wErr error) error {
+				if wErr != nil {
+					return wErr
+				}
+				if d != nil && !d.IsDir() {
+					hasData = true
+					return filepath.SkipAll
+				}
+				return nil
+			})
+			if err != nil {
+				return "", 0, fmt.Errorf("không kiểm tra được dữ liệu cache không có metadata: %w", err)
+			}
+			if hasData {
+				return "", 0, errors.New("thư mục vfs có dữ liệu nhưng thiếu vfsMeta nên không thể xác minh tệp chưa đồng bộ")
+			}
+		}
 		return "", 0, nil
 	}
 
@@ -2104,27 +2178,33 @@ func QuarantineDirtyCache(cacheDir, mountLabel, destBaseDir string) (string, int
 	rescued := 0
 
 	walkErr := filepath.WalkDir(metaRoot, func(metaPath string, d os.DirEntry, err error) error {
-		if err != nil || d == nil || d.IsDir() {
+		if err != nil {
+			return fmt.Errorf("không duyệt được metadata %s: %w", metaPath, err)
+		}
+		if d == nil || d.IsDir() {
 			return nil
 		}
 		raw, rErr := os.ReadFile(metaPath)
 		if rErr != nil {
-			return nil
+			return fmt.Errorf("không đọc được metadata %s: %w", metaPath, rErr)
 		}
 		var meta struct {
-			Dirty bool `json:"Dirty"`
+			Dirty *bool `json:"Dirty"`
 		}
-		if json.Unmarshal(raw, &meta) != nil || !meta.Dirty {
+		if err := json.Unmarshal(raw, &meta); err != nil || meta.Dirty == nil {
+			return fmt.Errorf("metadata cache không hợp lệ tại %s", metaPath)
+		}
+		if !*meta.Dirty {
 			return nil
 		}
 		rel, relErr := filepath.Rel(metaRoot, metaPath)
 		if relErr != nil || strings.HasPrefix(rel, "..") {
-			return nil
+			return fmt.Errorf("đường dẫn metadata không hợp lệ: %s", metaPath)
 		}
 		srcData := filepath.Join(dataRoot, rel)
 		st, stErr := os.Stat(srcData)
 		if stErr != nil || st.IsDir() {
-			return nil
+			return fmt.Errorf("tệp cache chưa đồng bộ bị thiếu dữ liệu gốc: %s", rel)
 		}
 		dstData := filepath.Join(destRoot, rel)
 		if err := os.MkdirAll(filepath.Dir(dstData), 0700); err != nil {
@@ -2133,13 +2213,44 @@ func QuarantineDirtyCache(cacheDir, mountLabel, destBaseDir string) (string, int
 		if err := copyFileToPath(srcData, dstData); err != nil {
 			return err
 		}
+		dstSt, dstErr := os.Stat(dstData)
+		if dstErr != nil || dstSt.Size() != st.Size() {
+			return fmt.Errorf("bản sao cứu dữ liệu không khớp kích thước: %s", rel)
+		}
 		rescued++
 		return nil
 	})
-	if rescued == 0 {
-		return "", 0, walkErr
+	if walkErr != nil {
+		return destRoot, rescued, walkErr
 	}
-	return destRoot, rescued, walkErr
+
+	if dataStatErr == nil {
+		dataErr := filepath.WalkDir(dataRoot, func(dataPath string, d os.DirEntry, err error) error {
+			if err != nil {
+				return fmt.Errorf("không duyệt được dữ liệu cache %s: %w", dataPath, err)
+			}
+			if d == nil || d.IsDir() {
+				return nil
+			}
+			rel, relErr := filepath.Rel(dataRoot, dataPath)
+			if relErr != nil || strings.HasPrefix(rel, "..") {
+				return fmt.Errorf("đường dẫn dữ liệu cache không hợp lệ: %s", dataPath)
+			}
+			metaPath := filepath.Join(metaRoot, rel)
+			if _, stErr := os.Stat(metaPath); stErr != nil {
+				return fmt.Errorf("tệp cache %s thiếu metadata tương ứng", rel)
+			}
+			return nil
+		})
+		if dataErr != nil {
+			return destRoot, rescued, dataErr
+		}
+	}
+
+	if rescued == 0 {
+		return "", 0, nil
+	}
+	return destRoot, rescued, nil
 }
 
 func copyFileToPath(src, dst string) error {

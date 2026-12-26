@@ -93,6 +93,8 @@ func newTestManagerFixture(t *testing.T) (*Manager, map[string]*fakeMountProc, m
 	}
 
 	mgr.drainRCFn = nil
+	mgr.prepareMountPointFn = func(string, string) error { return nil }
+	mgr.cleanupMountPointFn = func(string) {}
 	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
 		return &RCClient{
 			baseURL: servers[mc.ID].URL,
@@ -384,6 +386,8 @@ func TestAttachRemoveDisconnectAccountLifecycle(t *testing.T) {
 
 	oldFactory := mgr.rcFactory
 	mgr.drainRCFn = nil
+	mgr.prepareMountPointFn = func(string, string) error { return nil }
+	mgr.cleanupMountPointFn = func(string) {}
 	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
 		if _, ok := servers[mc.ID]; ok {
 			return oldFactory(mc, mgrCfg)
@@ -646,6 +650,8 @@ func TestBuildMountArgsAndConnectMegaMount(t *testing.T) {
 	}))
 	defer rcSrv.Close()
 	mgr.drainRCFn = nil
+	mgr.prepareMountPointFn = func(string, string) error { return nil }
+	mgr.cleanupMountPointFn = func(string) {}
 	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
 		return NewRCClient(strings.TrimPrefix(rcSrv.URL, "http://"), "", "")
 	}
@@ -1054,42 +1060,221 @@ func TestIsAuthErrorTextStrictMatching(t *testing.T) {
 }
 
 func TestStopMountRequiresLiveStats(t *testing.T) {
- for _,reply:=range []string{"unavailable","{}",\`{"diskCache":{"uploadsPaused":1}}\`,\`{"diskCache":{"erroredFiles":1}}\`,\`{"busy":true,"diskCache":{}}\`} {
- t.Run(reply,func(t *testing.T){
- mgr,_,servers:=newTestManagerFixture(t)
- var quits atomic.Int32
- servers["x"].Config.Handler=http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
- if r.URL.Path=="/core/quit" {quits.Add(1)}
- if reply=="unavailable"{w.WriteHeader(503);return}
- _,_=w.Write([]byte(reply))
- })
- ctx,cancel:=context.WithTimeout(context.Background(),time.Second)
- defer cancel()
- require.NoError(t,mgr.StartMount(ctx,"x"))
- require.Error(t,mgr.StopMount(ctx,"x",false))
- assert.Zero(t,quits.Load())
- _,list,_:=mgr.Snapshot()
- assert.NotEqual(t,StateStopping,list[0].State)
- })
- }
+	for _, reply := range []string{"unavailable", "{}", `{"diskCache":{"uploadsPaused":1}}`, `{"diskCache":{"erroredFiles":1}}`, `{"busy":true,"diskCache":{}}`} {
+		t.Run(reply, func(t *testing.T) {
+			mgr, _, servers := newTestManagerFixture(t)
+			var quits atomic.Int32
+			servers["x"].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/core/quit" {
+					quits.Add(1)
+				}
+				if reply == "unavailable" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(reply))
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			require.NoError(t, mgr.StartMount(ctx, "x"))
+			require.Error(t, mgr.StopMount(ctx, "x", false))
+			assert.Zero(t, quits.Load())
+			_, list, _ := mgr.Snapshot()
+			assert.NotEqual(t, StateStopping, list[0].State)
+		})
+	}
 }
 
-func TestRemoveMountPreservesUnverifiedCache(t *testing.T){
- for _,meta:=range []string{"broken","{}","null","missing","dirty without data"}{
- t.Run(meta,func(t *testing.T){
- mgr,_,_:=newTestManagerFixture(t)
- dir:=t.TempDir()
- mgr.quarantineBaseDir=t.TempDir()
- mgr.mounts["x"].Config.CacheDir=dir
- mgr.cfg.Mounts[0].CacheDir=dir
- for _,sub:=range []string{"vfs","vfsMeta"}{require.NoError(t,os.MkdirAll(filepath.Join(dir,sub),0700))}
- data:=filepath.Join(dir,"vfs","sample")
- if meta!="dirty without data"{require.NoError(t,os.WriteFile(data,[]byte("draft"),0600))}else{meta=\`{"Dirty":true}\`}
- if meta!="missing"{require.NoError(t,os.WriteFile(filepath.Join(dir,"vfsMeta","sample"),[]byte(meta),0600))}
- require.Error(t,mgr.RemoveMount(context.Background(),"x",false,false,true))
- cfg,_,_:=mgr.Snapshot()
- require.Len(t,cfg.Mounts,2)
- require.DirExists(t,dir)
- })
- }
+func TestRemoveMountPreservesUnverifiedCache(t *testing.T) {
+	for _, meta := range []string{"broken", "{}", "null", "missing", "dirty without data"} {
+		t.Run(meta, func(t *testing.T) {
+			mgr, _, _ := newTestManagerFixture(t)
+			dir := t.TempDir()
+			mgr.quarantineBaseDir = t.TempDir()
+			mgr.mounts["x"].Config.CacheDir = dir
+			mgr.cfg.Mounts[0].CacheDir = dir
+			for _, sub := range []string{"vfs", "vfsMeta"} {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, sub), 0700))
+			}
+			data := filepath.Join(dir, "vfs", "sample")
+			if meta != "dirty without data" {
+				require.NoError(t, os.WriteFile(data, []byte("draft"), 0600))
+			} else {
+				meta = `{"Dirty":true}`
+			}
+			if meta != "missing" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "vfsMeta", "sample"), []byte(meta), 0600))
+			}
+			require.Error(t, mgr.RemoveMount(context.Background(), "x", false, false, true))
+			cfg, _, _ := mgr.Snapshot()
+			require.Len(t, cfg.Mounts, 2)
+			require.DirExists(t, dir)
+		})
+	}
+}
+
+func TestCompleteGoogleDriveOAuthPreservesBusyMount(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	mgr.supportedFlags = map[string]bool{
+		"--vfs-recycle-bin":       true,
+		"--vfs-conflict-strategy": true,
+		"--drive-use-trash":       true,
+	}
+
+	var quits atomic.Int32
+	gdProc := newFakeProc(4001)
+	oldStarter := mgr.processStarter
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		for _, a := range args {
+			if strings.HasPrefix(a, "gd_") || strings.Contains(a, "Google") || a == "Z:" {
+				return gdProc, nil
+			}
+		}
+		return oldStarter(ctx, bin, args)
+	}
+	gdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"fs":"gd","inUse":1,"diskCache":{"bytesUsed":10,"files":1,"uploadsInProgress":0,"uploadsQueued":1,"uploadsPaused":0}}`))
+		case "/core/quit":
+			quits.Add(1)
+			_ = gdProc.Kill()
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(gdSrv.Close)
+	oldFactory := mgr.rcFactory
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		if strings.EqualFold(mc.Provider, "gdrive") {
+			return &RCClient{baseURL: gdSrv.URL, httpCli: gdSrv.Client()}
+		}
+		return oldFactory(mc, mgrCfg)
+	}
+
+	tok := &oauth2.Token{
+		AccessToken:  "acc-1",
+		RefreshToken: "ref-1",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}
+	about := &GoogleDriveAbout{}
+	about.User.PermissionID = "perm-busy-1"
+	about.User.DisplayName = "Busy User"
+	about.User.EmailAddress = "busy@example.com"
+
+	ch := &PKCEChallenge{clientID: "cid", clientSecret: "csec"}
+	ctx := context.Background()
+	_, err := mgr.CompleteGoogleDriveOAuth(ctx, ch, tok, about)
+	require.NoError(t, err)
+
+	// Re-auth with queued upload must NOT send core/quit.
+	ch2 := &PKCEChallenge{clientID: "cid", clientSecret: "csec", AccountID: hashGoogleAccountID("perm-busy-1")}
+	tok2 := &oauth2.Token{
+		AccessToken:  "acc-2",
+		RefreshToken: "ref-2",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}
+	_, err = mgr.CompleteGoogleDriveOAuth(ctx, ch2, tok2, about)
+	assert.Error(t, err)
+	assert.Zero(t, quits.Load(), "re-auth must not kill a Google Drive mount with queued uploads")
+}
+
+func TestDisconnectGoogleDriveChecksAllBeforeStopping(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	mgr.supportedFlags = map[string]bool{
+		"--vfs-recycle-bin":       true,
+		"--vfs-conflict-strategy": true,
+		"--drive-use-trash":       true,
+	}
+
+	accID := hashGoogleAccountID("perm-two-mounts")
+	var quitA, quitB atomic.Int32
+	procA := newFakeProc(5001)
+	procB := newFakeProc(5002)
+	oldStarter := mgr.processStarter
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "gd-a"):
+			return procA, nil
+		case strings.Contains(joined, "gd-b"):
+			return procB, nil
+		default:
+			return oldStarter(ctx, bin, args)
+		}
+	}
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/core/quit" {
+			quitA.Add(1)
+			_ = procA.Kill()
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"fs":"a","inUse":0,"diskCache":{"bytesUsed":0,"files":0,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+	}))
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/core/quit" {
+			quitB.Add(1)
+			_ = procB.Kill()
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"fs":"b","inUse":1,"diskCache":{"bytesUsed":10,"files":1,"uploadsInProgress":0,"uploadsQueued":1,"uploadsPaused":0}}`))
+	}))
+	t.Cleanup(srvA.Close)
+	t.Cleanup(srvB.Close)
+	oldFactory := mgr.rcFactory
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		switch mc.ID {
+		case "gd-a":
+			return &RCClient{baseURL: srvA.URL, httpCli: srvA.Client()}
+		case "gd-b":
+			return &RCClient{baseURL: srvB.URL, httpCli: srvB.Client()}
+		default:
+			return oldFactory(mc, mgrCfg)
+		}
+	}
+
+	mgr.gdrive.mu.Lock()
+	mgr.gdrive.records[accID] = &GoogleDriveAccountRecord{
+		ID:           accID,
+		PermissionID: "perm-two-mounts",
+		RemoteName:   accID,
+		DisplayName:  "Two Mounts",
+		Email:        "two@example.com",
+		Generation:   1,
+	}
+	require.NoError(t, mgr.gdrive.saveLocked())
+	mgr.gdrive.mu.Unlock()
+
+	mgr.mu.Lock()
+	for _, id := range []string{"gd-a", "gd-b"} {
+		mc := MountConfig{
+			ID:          id,
+			Label:       id,
+			Remote:      accID + ":",
+			DriveLetter: strings.ToUpper(string(rune('K' + len(mgr.order))) + ":"),
+			Provider:    "gdrive",
+			AccountID:   accID,
+			Enabled:     true,
+			LogFile:     filepath.Join(t.TempDir(), id+".log"),
+		}
+		mgr.cfg.Mounts = append(mgr.cfg.Mounts, mc)
+		mgr.order = append(mgr.order, id)
+		mgr.mounts[id] = &MountRuntime{
+			Config: mc,
+			State:  StateHealthy,
+			rc:     mgr.rcFactory(mc, mgr.cfg.Manager),
+		}
+	}
+	mgr.mu.Unlock()
+
+	err := mgr.DisconnectGoogleDrive(context.Background(), accID, false)
+	require.Error(t, err)
+	assert.Zero(t, quitA.Load(), "mount A must not be stopped when mount B is busy")
+	assert.Zero(t, quitB.Load(), "mount B must not be stopped when busy")
+	assert.NotEmpty(t, mgr.GoogleDriveAccounts(), "account must remain intact when disconnect fails")
 }

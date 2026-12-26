@@ -72,33 +72,52 @@ func resolveMountForLocalPath(cfgPath, localPath string) (*MountConfig, string, 
 	if _, err := os.Stat(absPath); err != nil {
 		return nil, absPath, "", fmt.Errorf("không tìm thấy đường dẫn:\n%s", absPath)
 	}
-	if len(absPath) < 2 || absPath[1] != ':' {
-		return nil, absPath, "", fmt.Errorf("chỉ hỗ trợ ổ đĩa đã mount (X:, Y:).\nĐường dẫn: %s", absPath)
-	}
-	driveLetter := strings.ToUpper(absPath[:2])
-
 	var matched *MountConfig
-	if cfg, err := LoadConfig(cfgPath); err == nil && cfg != nil {
-		for i := range cfg.Mounts {
-			if strings.EqualFold(strings.TrimSpace(cfg.Mounts[i].DriveLetter), driveLetter) {
-				mc := cfg.Mounts[i]
-				matched = &mc
-				break
+	var rel string
+	if len(absPath) >= 2 && absPath[1] == ':' {
+		driveLetter := strings.ToUpper(absPath[:2])
+		if cfg, err := LoadConfig(cfgPath); err == nil && cfg != nil {
+			for i := range cfg.Mounts {
+				if strings.EqualFold(strings.TrimSpace(cfg.Mounts[i].DriveLetter), driveLetter) {
+					mc := cfg.Mounts[i]
+					matched = &mc
+					break
+				}
 			}
 		}
-	}
-	if matched == nil {
-		switch driveLetter {
-		case "X:":
-			matched = &MountConfig{ID: "x", DriveLetter: "X:", Remote: "onedrive:"}
-		case "Y:":
-			matched = &MountConfig{ID: "y", DriveLetter: "Y:", Remote: "emc-va:"}
-		default:
-			return nil, absPath, "", fmt.Errorf("ổ %s không phải ổ mount rclone", driveLetter)
+		if matched == nil {
+			switch driveLetter {
+			case "X:":
+				matched = &MountConfig{ID: "x", DriveLetter: "X:", Remote: "onedrive:"}
+			case "Y:":
+				matched = &MountConfig{ID: "y", DriveLetter: "Y:", Remote: "emc-va:"}
+			default:
+				return nil, absPath, "", fmt.Errorf("ổ %s không phải ổ mount rclone", driveLetter)
+			}
+		}
+		rel = strings.TrimLeft(filepath.ToSlash(absPath[2:]), "/")
+	} else {
+		if cfg, err := LoadConfig(cfgPath); err == nil && cfg != nil {
+			cleanAbs := filepath.Clean(absPath)
+			for i := range cfg.Mounts {
+				target := strings.TrimSpace(cfg.Mounts[i].DriveLetter)
+				if !strings.HasPrefix(target, "/") {
+					continue
+				}
+				cleanTarget := filepath.Clean(target)
+				if cleanAbs == cleanTarget || strings.HasPrefix(cleanAbs, cleanTarget+"/") {
+					mc := cfg.Mounts[i]
+					matched = &mc
+					rel = strings.TrimLeft(filepath.ToSlash(strings.TrimPrefix(cleanAbs, cleanTarget)), "/")
+					break
+				}
+			}
+		}
+		if matched == nil {
+			return nil, absPath, "", fmt.Errorf("chỉ hỗ trợ ổ đĩa đã mount (X:, Y:).\nĐường dẫn: %s", absPath)
 		}
 	}
 
-	rel := strings.TrimLeft(filepath.ToSlash(absPath[2:]), "/")
 	remotePrefix := strings.TrimSuffix(strings.TrimSpace(matched.Remote), ":")
 	remoteTarget := remotePrefix + ":"
 	if rel != "" {

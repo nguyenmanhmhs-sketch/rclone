@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 )
 
 func pairDashboardTestClient(t *testing.T, handler http.Handler, sec *SecurityManager) (cookies []*http.Cookie, sessTok, csrfTok string) {
@@ -261,7 +262,7 @@ func TestPKCEAuthManagerStateValidation(t *testing.T) {
 	assert.Empty(t, status.CodeVerifier)
 }
 
-func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
+func TestWebUIOneDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
 	mgr, _, servers := newTestManagerFixture(t)
 	sec := NewSecurityManager("127.0.0.1:5588", time.Hour, 30*time.Second)
 	wui := NewWebUI(mgr, sec, nil, nil)
@@ -437,10 +438,15 @@ func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
 			if a == "H:" {
 				hProc := newFakeProc(3004)
 				zSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path == "/core/quit" {
+					switch r.URL.Path {
+					case "/vfs/stats":
+						_, _ = w.Write([]byte(`{"fs":"h","inUse":0,"diskCache":{"bytesUsed":0,"files":0,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+					case "/core/quit":
 						_ = hProc.Kill()
+						_, _ = w.Write([]byte(`{}`))
+					default:
+						_, _ = w.Write([]byte(`{}`))
 					}
-					_, _ = w.Write([]byte(`{}`))
 				})
 				return hProc, nil
 			}
@@ -465,7 +471,7 @@ func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), `"mounts"`)
 
 	rec = authedReq(http.MethodPost, "/api/mounts/"+attachOut.Mount.Config.ID+"/remove", `{}`)
-	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	// Disconnect account cleanly.
 	rec = authedReq(http.MethodPost, "/api/accounts/"+accID+"/disconnect", `{}`)
@@ -563,4 +569,163 @@ func TestWebUIMegaConnectAndFeedbackEndpoints(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"drive_letter":"W:"`)
 	assert.Contains(t, rec.Body.String(), `:Obsidian"`)
+}
+
+func TestWebUIGoogleDriveOAuthDiscoverAndMountAPIs(t *testing.T) {
+	mgr, _, servers := newTestManagerFixture(t)
+	mgr.supportedFlags = map[string]bool{
+		"--vfs-recycle-bin":       true,
+		"--vfs-conflict-strategy": true,
+		"--drive-use-trash":       true,
+	}
+	sec := NewSecurityManager("127.0.0.1:5588", time.Hour, 30*time.Second)
+	wui := NewWebUI(mgr, sec, nil, nil)
+	h := wui.Handler()
+	cookies, sessTok, csrfTok := pairDashboardTestClient(t, h, sec)
+
+	mockGD := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/token":
+			_, _ = w.Write([]byte(`{"access_token":"gd-acc-secret","refresh_token":"gd-ref-secret","token_type":"Bearer","expires_in":3600}`))
+		case "/about":
+			_, _ = w.Write([]byte(`{"user":{"permissionId":"perm-webui-1","displayName":"GD Web User","emailAddress":"gduser@example.com"},"storageQuota":{"usage":"2048","limit":"1048576"}}`))
+		case "/drives":
+			_, _ = w.Write([]byte(`{"drives":[{"id":"sd-team-1","name":"Team Drive"}]}`))
+		case "/files":
+			_, _ = w.Write([]byte(`{"files":[{"id":"f-docs","name":"Docs","mimeType":"application/vnd.google-apps.folder"}]}`))
+		case "/files/f-docs":
+			_, _ = w.Write([]byte(`{"id":"f-docs","name":"Docs","mimeType":"application/vnd.google-apps.folder","trashed":false}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGD.Close()
+
+	mgr.gdriveClient.apiBaseURL = mockGD.URL
+	mgr.auth.googleEndpoint = &oauth2.Endpoint{
+		AuthURL:  mockGD.URL + "/auth",
+		TokenURL: mockGD.URL + "/token",
+	}
+	var openedURL string
+	mgr.auth.openURLFn = func(u string) error {
+		openedURL = u
+		return nil
+	}
+
+	var gdProcs []*fakeMountProc
+	var gdPID int = 6000
+	oldStarter := mgr.processStarter
+	mgr.processStarter = func(c context.Context, bin string, args []string) (MountProcess, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "gd_") || strings.Contains(joined, "Google") || strings.Contains(joined, "Docs") {
+			gdPID++
+			p := newFakeProc(gdPID)
+			gdProcs = append(gdProcs, p)
+			return p, nil
+		}
+		return oldStarter(c, bin, args)
+	}
+	gdRC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"fs":"gd","inUse":0,"diskCache":{"bytesUsed":0,"files":0,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+		case "/core/quit":
+			for _, p := range gdProcs {
+				_ = p.Kill()
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer gdRC.Close()
+	oldFactory := mgr.rcFactory
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		if _, ok := servers[mc.ID]; ok {
+			return oldFactory(mc, mgrCfg)
+		}
+		return &RCClient{baseURL: gdRC.URL, httpCli: gdRC.Client()}
+	}
+
+	reqWith := func(method, target, body, idemp string, withSession, withCSRF bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:5588"+target, strings.NewReader(body))
+		req.Host = "127.0.0.1:5588"
+		req.Header.Set("Origin", "http://127.0.0.1:5588")
+		if withSession {
+			for _, c := range cookies {
+				req.AddCookie(c)
+			}
+			req.Header.Set(sessionHeaderName, sessTok)
+		}
+		if withCSRF && method != http.MethodGet {
+			req.Header.Set(csrfHeaderName, csrfTok)
+		}
+		if idemp != "" {
+			req.Header.Set("X-Idempotency-Key", idemp)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Write requests missing session, CSRF, or idempotency key must be rejected.
+	assert.Equal(t, http.StatusUnauthorized, reqWith(http.MethodPost, "/api/oauth/login/start", `{"provider":"gdrive"}`, "k0", false, false).Code)
+	assert.Equal(t, http.StatusForbidden, reqWith(http.MethodPost, "/api/oauth/login/start", `{"provider":"gdrive"}`, "k1", true, false).Code)
+	assert.Equal(t, http.StatusBadRequest, reqWith(http.MethodPost, "/api/oauth/login/start", `{"provider":"gdrive"}`, "", true, true).Code)
+
+	// Start Google OAuth login with provider=gdrive.
+	startBody := `{"provider":"gdrive","clientId":"cid-test","clientSecret":"csec-test","redirectUri":"http://127.0.0.1:0/"}`
+	rec := reqWith(http.MethodPost, "/api/oauth/login/start", startBody, "gd-start-1", true, true)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var ch PKCEChallenge
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ch))
+	assert.Equal(t, "gdrive", ch.Provider)
+	assert.Empty(t, ch.AuthorizeURL, "API must not expose state-bearing authorizeUrl for Google OAuth")
+	require.NotEmpty(t, openedURL)
+
+	u, err := url.Parse(openedURL)
+	require.NoError(t, err)
+	cbResp, err := http.Get(ch.RedirectURI + "?code=gdcode&state=" + url.QueryEscape(u.Query().Get("state")))
+	require.NoError(t, err)
+	_ = cbResp.Body.Close()
+	assert.Equal(t, http.StatusOK, cbResp.StatusCode)
+
+	// State endpoint shows Google account without leaking tokens or client secret.
+	rec = reqWith(http.MethodGet, "/api/state", "", "", true, false)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "gd-acc-secret")
+	assert.NotContains(t, rec.Body.String(), "gd-ref-secret")
+	assert.NotContains(t, rec.Body.String(), "csec-test")
+	assert.Contains(t, rec.Body.String(), "gduser@example.com")
+
+	accID := hashGoogleAccountID("perm-webui-1")
+
+	// Discover My Drive + Shared Drives.
+	rec = reqWith(http.MethodGet, "/api/gdrive/discover?accountId="+url.QueryEscape(accID), "", "", true, false)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "Team Drive")
+
+	// Browse folders.
+	rec = reqWith(http.MethodGet, "/api/gdrive/folders?accountId="+url.QueryEscape(accID), "", "", true, false)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "f-docs")
+
+	// Attach subfolder without idempotency key fails.
+	attachBody, _ := json.Marshal(AttachGoogleDriveRequest{
+		AccountID:    accID,
+		Label:        "Docs Sub",
+		RootFolderID: "f-docs",
+	})
+	assert.Equal(t, http.StatusBadRequest, reqWith(http.MethodPost, "/api/gdrive/attach", string(attachBody), "", true, true).Code)
+
+	rec = reqWith(http.MethodPost, "/api/gdrive/attach", string(attachBody), "gd-attach-1", true, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"provider":"gdrive"`)
+
+	// Disconnect without idempotency key fails, then succeeds cleanly when idle.
+	discBody := fmt.Sprintf(`{"accountId":%q,"force":false}`, accID)
+	assert.Equal(t, http.StatusBadRequest, reqWith(http.MethodPost, "/api/gdrive/disconnect", discBody, "", true, true).Code)
+	rec = reqWith(http.MethodPost, "/api/gdrive/disconnect", discBody, "gd-disc-1", true, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }

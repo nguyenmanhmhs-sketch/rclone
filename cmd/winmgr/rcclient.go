@@ -33,6 +33,7 @@ func NewRCClient(addr, user, pass string) *RCClient {
 type VFSStatsResponse struct {
 	FS            string `json:"fs"`
 	InUse         int    `json:"inUse"`
+	Busy          bool   `json:"busy,omitempty"`
 	MetadataCache *struct {
 		Dirs  int `json:"dirs"`
 		Files int `json:"files"`

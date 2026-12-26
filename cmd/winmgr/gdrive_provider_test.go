@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/oauth2"
 )
@@ -221,6 +222,10 @@ func TestExecuteShareLinkBlocksGoogleDrive(t *testing.T) {
 	if err := os.WriteFile(target, []byte("hello"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	mountTarget := strings.ToUpper(filepath.VolumeName(target))
+	if mountTarget == "" {
+		mountTarget = dir
+	}
 	cfg := Config{
 		Version: 1,
 		Manager: ManagerConfig{ListenAddr: "127.0.0.1:5588"},
@@ -228,7 +233,7 @@ func TestExecuteShareLinkBlocksGoogleDrive(t *testing.T) {
 			ID:                 "gd1",
 			Label:              "Google Drive",
 			Remote:             "gd_test:",
-			DriveLetter:        strings.ToUpper(filepath.VolumeName(target)),
+			DriveLetter:        mountTarget,
 			Provider:           "gdrive",
 			CacheDir:           filepath.Join(dir, "cache"),
 			LogFile:            filepath.Join(dir, "gd1.log"),
@@ -263,5 +268,154 @@ func TestExecuteShareLinkBlocksGoogleDrive(t *testing.T) {
 	})
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "Google Drive") {
 		t.Fatalf("expected Google Drive share link block error, got: %v", res.Err)
+	}
+}
+
+func TestGoogleDriveMultiAccountReauthAndTokenGeneration(t *testing.T) {
+	mgr, _, _ := newTestManagerFixture(t)
+	mgr.supportedFlags = map[string]bool{
+		"--vfs-recycle-bin":       true,
+		"--vfs-conflict-strategy": true,
+		"--drive-use-trash":       true,
+	}
+	var gdProcs []*fakeMountProc
+	var gdPID int = 7000
+	oldStarter := mgr.processStarter
+	mgr.processStarter = func(ctx context.Context, bin string, args []string) (MountProcess, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "gd_") || strings.Contains(joined, "Google") {
+			gdPID++
+			p := newFakeProc(gdPID)
+			gdProcs = append(gdProcs, p)
+			return p, nil
+		}
+		return oldStarter(ctx, bin, args)
+	}
+	gdRC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"fs":"gd","inUse":0,"diskCache":{"bytesUsed":0,"files":0,"uploadsInProgress":0,"uploadsQueued":0,"uploadsPaused":0}}`))
+		case "/core/quit":
+			for _, p := range gdProcs {
+				_ = p.Kill()
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(gdRC.Close)
+	oldFactory := mgr.rcFactory
+	mgr.rcFactory = func(mc MountConfig, mgrCfg ManagerConfig) *RCClient {
+		if strings.EqualFold(mc.Provider, "gdrive") {
+			return &RCClient{baseURL: gdRC.URL, httpCli: gdRC.Client()}
+		}
+		return oldFactory(mc, mgrCfg)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	makeAbout := func(permID, name, email string) *GoogleDriveAbout {
+		a := &GoogleDriveAbout{}
+		a.User.PermissionID = permID
+		a.User.DisplayName = name
+		a.User.EmailAddress = email
+		return a
+	}
+
+	// Missing refresh token on a brand-new account must be rejected.
+	_, err := mgr.CompleteGoogleDriveOAuth(ctx, &PKCEChallenge{clientID: "cid", clientSecret: "csec"}, &oauth2.Token{
+		AccessToken: "acc-no-ref",
+		Expiry:      time.Now().Add(time.Hour),
+	}, makeAbout("perm-a", "User A", "a@example.com"))
+	if err == nil {
+		t.Fatal("expected error when new Google login lacks refresh token")
+	}
+
+	// Add accounts A and B.
+	snapA, err := mgr.CompleteGoogleDriveOAuth(ctx, &PKCEChallenge{clientID: "cid", clientSecret: "csec"}, &oauth2.Token{
+		AccessToken:  "acc-a-1",
+		RefreshToken: "ref-a-1",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}, makeAbout("perm-a", "User A", "a@example.com"))
+	if err != nil {
+		t.Fatalf("CompleteGoogleDriveOAuth A: %v", err)
+	}
+	snapB, err := mgr.CompleteGoogleDriveOAuth(ctx, &PKCEChallenge{clientID: "cid", clientSecret: "csec"}, &oauth2.Token{
+		AccessToken:  "acc-b-1",
+		RefreshToken: "ref-b-1",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}, makeAbout("perm-b", "User B", "b@example.com"))
+	if err != nil {
+		t.Fatalf("CompleteGoogleDriveOAuth B: %v", err)
+	}
+	if snapA.ID == snapB.ID {
+		t.Fatal("expected distinct IDs for accounts A and B")
+	}
+
+	// Re-authenticating A with B's permissionId must be rejected.
+	_, err = mgr.CompleteGoogleDriveOAuth(ctx, &PKCEChallenge{clientID: "cid", clientSecret: "csec", AccountID: snapA.ID}, &oauth2.Token{
+		AccessToken:  "acc-wrong",
+		RefreshToken: "ref-wrong",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}, makeAbout("perm-b", "User B", "b@example.com"))
+	if err == nil {
+		t.Fatal("expected mismatch error when re-authenticating A with account B")
+	}
+
+	// Capture generation-1 token source before re-auth.
+	recA, tsOld, err := mgr.gdrive.tokenSourceFor(ctx, snapA.ID)
+	if err != nil {
+		t.Fatalf("tokenSourceFor A: %v", err)
+	}
+	gdTS := tsOld.(*gdriveTokenSource)
+	oldGen := recA.Generation
+
+	// Re-auth A with same clientID and empty refresh token must preserve ref-a-1 and bump generation.
+	_, err = mgr.CompleteGoogleDriveOAuth(ctx, &PKCEChallenge{clientID: "cid", clientSecret: "csec", AccountID: snapA.ID}, &oauth2.Token{
+		AccessToken: "acc-a-2",
+		TokenType:   "Bearer",
+		Expiry:      time.Now().Add(time.Hour),
+	}, makeAbout("perm-a", "User A", "a@example.com"))
+	if err != nil {
+		t.Fatalf("re-auth A: %v", err)
+	}
+
+	// Stale token-refresh persistence from old generation must fail and not overwrite new token.
+	if err := gdTS.persistFn(snapA.ID, recA.RemoteName, oldGen, &oauth2.Token{
+		AccessToken:  "acc-stale",
+		RefreshToken: "ref-stale",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	}); err == nil {
+		t.Fatal("expected stale generation token persist to be rejected")
+	}
+
+	// Verify saved remote retained ref-a-1 and acc-a-2.
+	remA, err := mgr.gdrive.store.GetGoogleDriveRemote(recA.RemoteName)
+	if err != nil {
+		t.Fatalf("GetGoogleDriveRemote A: %v", err)
+	}
+	savedTok, err := ParseOAuth2Token(remA.TokenJSON)
+	if err != nil {
+		t.Fatalf("ParseOAuth2Token A: %v", err)
+	}
+	if savedTok.AccessToken != "acc-a-2" || savedTok.RefreshToken != "ref-a-1" {
+		t.Fatalf("unexpected saved token after re-auth: access=%q refresh=%q", savedTok.AccessToken, savedTok.RefreshToken)
+	}
+
+	// Simulated restart: fresh registry reloads both accounts without exposing secrets.
+	reloaded := newGoogleDriveRegistry(mgr.configPath, NewGoogleDriveClient())
+	if len(reloaded.records) != 2 {
+		t.Fatalf("expected 2 reloaded Google Drive accounts, got %d", len(reloaded.records))
+	}
+	rawSnaps, _ := json.Marshal(mgr.GoogleDriveAccounts())
+	for _, secret := range []string{"acc-a-2", "ref-a-1", "acc-b-1", "ref-b-1", "csec"} {
+		if strings.Contains(string(rawSnaps), secret) {
+			t.Fatalf("secret %q leaked in GoogleDriveAccounts snapshot", secret)
+		}
 	}
 }
