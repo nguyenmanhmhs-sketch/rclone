@@ -1278,3 +1278,20 @@ func TestDisconnectGoogleDriveChecksAllBeforeStopping(t *testing.T) {
 	assert.Zero(t, quitB.Load(), "mount B must not be stopped when busy")
 	assert.NotEmpty(t, mgr.GoogleDriveAccounts(), "account must remain intact when disconnect fails")
 }
+
+func TestStopMountForceKillsHungProcess(t *testing.T) {
+	mgr, _, servers := newTestManagerFixture(t)
+	servers["x"].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Simulate hung rclone process that acknowledges /core/quit without exiting.
+		_, _ = w.Write([]byte(`{}`))
+	})
+	startCtx := context.Background()
+	require.NoError(t, mgr.StartMount(startCtx, "x"))
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	require.NoError(t, mgr.StopMount(stopCtx, "x", true))
+
+	_, list, _ := mgr.Snapshot()
+	assert.Equal(t, StateStopped, list[0].State)
+}

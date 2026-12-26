@@ -331,17 +331,19 @@ func (th *TrayHost) wndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uin
 		return 0
 	case wmQueryEndSession:
 		if th.hasBusyTransfers() {
-			reasonPtr, _ := windows.UTF16PtrFromString("Đang có tệp chờ tải lên OneDrive; vui lòng chờ xả hàng đợi trước khi tắt máy.")
+			reasonPtr, _ := windows.UTF16PtrFromString("Đang có tệp chờ tải lên đám mây; vui lòng chờ xả hàng đợi trước khi tắt máy.")
 			if procShutdownBlockCr.Find() == nil {
 				_, _, _ = procShutdownBlockCr.Call(uintptr(hwnd), uintptr(unsafe.Pointer(reasonPtr)))
 			}
 			go func() {
+				defer func() {
+					if procShutdownBlockDestr.Find() == nil {
+						_, _, _ = procShutdownBlockDestr.Call(uintptr(hwnd))
+					}
+				}()
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				errs := th.mgr.FlushAndShutdownAll(ctx, false)
-				cancel()
-				if len(errs) == 0 && procShutdownBlockDestr.Find() == nil {
-					_, _, _ = procShutdownBlockDestr.Call(uintptr(hwnd))
-				}
+				defer cancel()
+				_ = th.mgr.FlushAndShutdownAll(ctx, false)
 			}()
 			return 0
 		}

@@ -582,6 +582,25 @@ func (m *Manager) StopMount(ctx context.Context, id string, force bool) error {
 		select {
 		case <-doneCh:
 		case <-ctx.Done():
+			if force {
+				_ = proc.Kill()
+				select {
+				case <-doneCh:
+				case <-time.After(2 * time.Second):
+				}
+				m.mu.Lock()
+				if rt.proc == proc {
+					rt.State = StateStopped
+					rt.PID = 0
+					rt.Reason = ""
+					m.notifyLocked()
+				}
+				m.mu.Unlock()
+				if m.cleanupMountPointFn != nil {
+					m.cleanupMountPointFn(mountTarget)
+				}
+				return nil
+			}
 			return fmt.Errorf("mount %s timed out waiting to exit cleanly: %w", id, ctx.Err())
 		}
 	} else {
